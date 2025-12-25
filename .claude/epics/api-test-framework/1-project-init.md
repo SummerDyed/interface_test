@@ -1,8 +1,8 @@
 ---
 name: 项目初始化与依赖配置
-status: completed
+status: closed
 created: 2025-12-25T17:55:38Z
-updated: 2025-12-25T11:39:24Z
+updated: 2025-12-25T11:47:11Z
 github: "https://github.com/qianmai-healthy/Interface-test-script/issues/1"
 depends_on: []
 parallel: true
@@ -11,6 +11,7 @@ documentation:
   analysis: .claude/epics/api-test-framework/issues/#1/analysis.md
   progress: .claude/epics/api-test-framework/issues/#1/progress.md
 last_sync: 2025-12-25T11:39:24Z
+closed_at: 2025-12-25T11:47:11Z
 ---
 
 # 项目初始化与依赖配置
