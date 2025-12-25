@@ -2,10 +2,10 @@
 name: api-test-framework
 status: in-progress
 created: 2025-12-25T17:49:26Z
-progress: 15%
+progress: 8%
 prd: .claude/prds/api-test-framework.md
 github: "https://github.com/qianmai-healthy/Interface-test-script"
-last_sync: 2025-12-25T11:39:24Z
+last_sync: 2025-12-25T12:06:52Z
 ---
 
 # 智能接口测试框架 - 技术实现 Epic

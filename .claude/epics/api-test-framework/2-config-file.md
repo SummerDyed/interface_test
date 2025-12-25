@@ -1,8 +1,8 @@
 ---
 name: 配置文件实现
-status: completed
+status: closed
 created: 2025-12-25T17:55:38Z
-updated: 2025-12-25T11:36:10Z
+updated: 2025-12-25T12:05:43Z
 github: "https://github.com/qianmai-healthy/Interface-test-script/issues/2"
 depends_on: ["001"]
 parallel: true
@@ -10,6 +10,7 @@ deprecated: false
 documentation:
   analysis: .claude/epics/api-test-framework/issues/#2/analysis.md
   progress: .claude/epics/api-test-framework/issues/#2/progress.md
+  tests: tests/test_config_loader.py
 ---
 
 # 配置文件实现 (config.yaml)

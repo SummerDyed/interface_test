@@ -5,8 +5,9 @@
 """
 
 import os
+import yaml
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 
 class ConfigLoader:
@@ -47,7 +48,7 @@ class ConfigLoader:
             with open(self.config_path, 'r', encoding='utf-8') as f:
                 self._config = yaml.safe_load(f)
         except yaml.YAMLError as e:
-            raise ValueError(f"配置文件解析错误: {e}")
+            raise ValueError(f"配置文件解析错误: {e}") from e
 
         # 处理环境变量替换
         self._config = self._resolve_env_vars(self._config)
@@ -67,9 +68,9 @@ class ConfigLoader:
         """
         if isinstance(obj, dict):
             return {k: self._resolve_env_vars(v) for k, v in obj.items()}
-        elif isinstance(obj, list):
+        if isinstance(obj, list):
             return [self._resolve_env_vars(item) for item in obj]
-        elif isinstance(obj, str) and obj.startswith("${") and obj.endswith("}"):
+        if isinstance(obj, str) and obj.startswith("${") and obj.endswith("}"):
             env_key = obj[2:-1]
             return os.getenv(env_key, "")
         return obj
@@ -149,7 +150,3 @@ class ConfigLoader:
             执行入口配置字典，包含 default 和 allowed 配置
         """
         return self._config.get('entry', {})
-
-
-# 导入放在文件末尾避免循环依赖
-import yaml
