@@ -1,0 +1,16 @@
+# Core
+requests>=2.31.0
+pyyaml>=6.0
+
+# LLM
+openai>=1.0.0
+
+# Scheduler
+apscheduler>=3.10.0
+
+# Testing
+pytest>=7.4.0
+allure-pytest>=2.13.0
+
+# Utilities
+python-dotenv>=1.0.0
