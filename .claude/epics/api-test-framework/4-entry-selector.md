@@ -1,12 +1,16 @@
 ---
 name: 入口选择器 CLI 实现
-status: open
+status: closed
 created: 2025-12-25T17:55:38Z
-updated: 2025-12-25T17:55:38Z
+updated: 2025-12-25T16:53:42Z
 github: "https://github.com/qianmai-healthy/Interface-test-script/issues/4"
 depends_on: ["002"]
 parallel: false
 deprecated: false
+documentation:
+  analysis: .claude/epics/api-test-framework/issues/4/analysis.md
+  progress: .claude/epics/api-test-framework/issues/4/progress.md
+  tests: tests/test_entry_validator.py
 ---
 
 # 入口选择器 CLI 实现
