@@ -3,7 +3,7 @@ name: 跳过机制与参数校验
 status: open
 created: 2025-12-25T17:55:38Z
 updated: 2025-12-25T17:55:38Z
-github: ""
+github: "https://github.com/qianmai-healthy/Interface-test-script/issues/5"
 depends_on: ["004"]
 parallel: false
 deprecated: false

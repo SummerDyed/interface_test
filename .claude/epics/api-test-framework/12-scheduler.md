@@ -3,7 +3,7 @@ name: APScheduler 定时任务调度器
 status: open
 created: 2025-12-25T17:55:38Z
 updated: 2025-12-25T17:55:38Z
-github: ""
+github: "https://github.com/qianmai-healthy/Interface-test-script/issues/12"
 depends_on: ["011"]
 parallel: false
 deprecated: false

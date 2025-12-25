@@ -3,7 +3,7 @@ name: 数据清洗节点实现
 status: open
 created: 2025-12-25T17:55:38Z
 updated: 2025-12-25T17:55:38Z
-github: ""
+github: "https://github.com/qianmai-healthy/Interface-test-script/issues/6"
 depends_on: ["002", "003"]
 parallel: false
 deprecated: false

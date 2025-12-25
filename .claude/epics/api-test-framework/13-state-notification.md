@@ -3,7 +3,7 @@ name: 状态持久化与 Webhook 通知
 status: open
 created: 2025-12-25T17:55:38Z
 updated: 2025-12-25T17:55:38Z
-github: ""
+github: "https://github.com/qianmai-healthy/Interface-test-script/issues/13"
 depends_on: ["012"]
 parallel: false
 deprecated: false

@@ -3,7 +3,7 @@ name: Allure 报告生成
 status: open
 created: 2025-12-25T17:55:38Z
 updated: 2025-12-25T17:55:38Z
-github: ""
+github: "https://github.com/qianmai-healthy/Interface-test-script/issues/11"
 depends_on: ["010"]
 parallel: false
 deprecated: false

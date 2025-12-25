@@ -3,7 +3,7 @@ name: 用例去重、合并与清理
 status: open
 created: 2025-12-25T17:55:38Z
 updated: 2025-12-25T17:55:38Z
-github: ""
+github: "https://github.com/qianmai-healthy/Interface-test-script/issues/9"
 depends_on: ["008"]
 parallel: false
 deprecated: false

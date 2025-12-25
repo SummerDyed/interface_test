@@ -3,7 +3,7 @@ name: 测试执行引擎
 status: open
 created: 2025-12-25T17:55:38Z
 updated: 2025-12-25T17:55:38Z
-github: ""
+github: "https://github.com/qianmai-healthy/Interface-test-script/issues/10"
 depends_on: ["009"]
 parallel: false
 deprecated: false

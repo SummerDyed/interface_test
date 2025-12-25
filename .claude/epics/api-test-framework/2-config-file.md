@@ -3,7 +3,7 @@ name: 配置文件实现
 status: open
 created: 2025-12-25T17:55:38Z
 updated: 2025-12-25T17:55:38Z
-github: ""
+github: "https://github.com/qianmai-healthy/Interface-test-script/issues/2"
 depends_on: ["001"]
 parallel: true
 deprecated: false

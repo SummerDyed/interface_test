@@ -3,7 +3,7 @@ name: 入口选择器 CLI 实现
 status: open
 created: 2025-12-25T17:55:38Z
 updated: 2025-12-25T17:55:38Z
-github: ""
+github: "https://github.com/qianmai-healthy/Interface-test-script/issues/4"
 depends_on: ["002"]
 parallel: false
 deprecated: false
