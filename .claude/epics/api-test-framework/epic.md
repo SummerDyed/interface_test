@@ -2,10 +2,10 @@
 name: api-test-framework
 status: in-progress
 created: 2025-12-25T17:49:26Z
-progress: 21%
+progress: 38%
 prd: .claude/prds/api-test-framework.md
 github: "https://github.com/qianmai-healthy/Interface-test-script"
-last_sync: 2025-12-25T16:53:42Z
+last_sync: 2025-12-25T17:41:40Z
 ---
 
 # 智能接口测试框架 - 技术实现 Epic
@@ -354,7 +354,7 @@ graph TB
   - --input 参数解析
   - **PRD 覆盖**: 3.2 执行入口选择器、验收标准 6.1
 
-- [ ] 005 - 跳过机制与参数校验
+- [x] 005 - 跳过机制与参数校验
   - 节点跳过逻辑
   - 入口参数校验
   - **PRD 覆盖**: 4.1 执行入口选择器配置、验收标准 6.1
