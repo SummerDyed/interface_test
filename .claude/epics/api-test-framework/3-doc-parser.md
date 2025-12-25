@@ -1,17 +1,17 @@
 ---
 name: 接口文档解析器
-status: in-progress
+status: closed
 created: 2025-12-25T17:55:38Z
-updated: 2025-12-25T23:50:00Z
+updated: 2025-12-25T17:36:00Z
 github: "https://github.com/qianmai-healthy/Interface-test-script/issues/3"
 depends_on: ["001"]
 parallel: false
 deprecated: false
 documentation:
-  analysis: .claude/epics/api-test-framework/issues#3/analysis.md
-  progress: .claude/epics/api-test-framework/issues#3/progress.md
-  tests: .claude/epics/api-test-framework/issues#3/tests/
-last_sync: 2025-12-25T23:50:00Z
+  analysis: .claude/epics/api-test-framework/issues/#3/analysis.md
+  progress: .claude/epics/api-test-framework/issues/#3/progress.md
+  tests: tests/doc_parser/test_parsers.py
+last_sync: 2025-12-25T17:36:00Z
 completion: 100
 commit: 1b07048
 ---

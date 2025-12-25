@@ -1,12 +1,16 @@
 ---
 name: 跳过机制与参数校验
-status: open
+status: closed
 created: 2025-12-25T17:55:38Z
-updated: 2025-12-25T17:55:38Z
+updated: 2025-12-25T17:32:33Z
 github: "https://github.com/qianmai-healthy/Interface-test-script/issues/5"
 depends_on: ["004"]
 parallel: false
 deprecated: false
+documentation:
+  analysis: .claude/epics/api-test-framework/issues/5/analysis.md
+  progress: .claude/epics/api-test-framework/issues/5/progress.md
+  tests: tests/test_entry_validator.py
 ---
 
 # 跳过机制与参数校验

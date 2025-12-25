@@ -1,12 +1,16 @@
 ---
 name: 数据清洗节点实现
-status: open
+status: in-progress
 created: 2025-12-25T17:55:38Z
-updated: 2025-12-25T17:55:38Z
+updated: 2025-12-25T18:02:16Z
 github: "https://github.com/qianmai-healthy/Interface-test-script/issues/6"
 depends_on: ["002", "003"]
 parallel: false
 deprecated: false
+documentation:
+  analysis: .claude/epics/api-test-framework/issues/6/analysis.md
+  progress: .claude/epics/api-test-framework/issues/6/progress.md
+  tests: tests/
 ---
 
 # 数据清洗节点实现

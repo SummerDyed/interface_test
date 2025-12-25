@@ -2,16 +2,19 @@
 入口参数验证器模块
 
 提供 CLI 入口参数的验证功能，支持从任意节点开始执行测试流程。
+同时提供数据结构和输出目录的验证功能。
 """
 
+import json
 from pathlib import Path
-from typing import List, Tuple
+from typing import Any, Dict, List, Tuple
 
 
 class EntryValidator:
     """入口参数验证器
 
     用于验证 CLI 入口参数的正确性，确保输入文件存在且为有效文件。
+    同时提供数据结构和输出目录的验证功能。
 
     Attributes:
         VALID_ENTRIES: 有效的入口模式列表
@@ -47,7 +50,30 @@ class EntryValidator:
             if not input_path.is_file():
                 return False, f"输入路径不是文件: {input_path}"
 
+            # 验证 JSON 格式
+            is_valid, error_msg = self._validate_json_format(input_file)
+            if not is_valid:
+                return False, error_msg
+
         return True, ""
+
+    def _validate_json_format(self, file_path: str) -> Tuple[bool, str]:
+        """验证 JSON 文件格式
+
+        Args:
+            file_path: 文件路径
+
+        Returns:
+            元组 (is_valid: bool, error_message: str)
+        """
+        try:
+            with open(file_path, 'r', encoding='utf-8') as f:
+                json.load(f)
+            return True, ""
+        except json.JSONDecodeError as e:
+            return False, f"JSON 格式错误: {e}"
+        except Exception as e:
+            return False, f"读取文件失败: {e}"
 
     def get_skip_nodes(self, entry: str) -> List[str]:
         """获取需要跳过的节点列表
@@ -86,3 +112,113 @@ class EntryValidator:
             有效入口模式列表
         """
         return self.VALID_ENTRIES.copy()
+
+    def validate_cleaned_data(self, data: Any) -> Tuple[bool, str]:
+        """验证清洗后的接口数据
+
+        Args:
+            data: 清洗后的数据
+
+        Returns:
+            元组 (is_valid: bool, error_message: str)
+        """
+        if data is None:
+            return False, "数据为空"
+
+        if not isinstance(data, list):
+            return False, "清洗数据应该是列表格式"
+
+        if len(data) == 0:
+            return False, "清洗数据为空"
+
+        # 检查必填字段
+        required_fields = ['endpoint_path', 'http_method', 'endpoint_summary']
+        for item in data:
+            if not isinstance(item, dict):
+                return False, "数据项应该是对象格式"
+
+            for field in required_fields:
+                if field not in item:
+                    return False, f"缺少必填字段: {field}"
+
+        return True, "数据有效"
+
+    def validate_test_cases(self, data: Any) -> Tuple[bool, str]:
+        """验证测试用例数据
+
+        Args:
+            data: 测试用例数据
+
+        Returns:
+            元组 (is_valid: bool, error_message: str)
+        """
+        if data is None:
+            return False, "数据为空"
+
+        if not isinstance(data, dict):
+            return False, "测试用例应该是对象格式"
+
+        if 'test_cases' not in data:
+            return False, "缺少 test_cases 字段"
+
+        cases = data['test_cases']
+        if not isinstance(cases, list):
+            return False, "test_cases 应该是列表格式"
+
+        if len(cases) == 0:
+            return False, "测试用例为空"
+
+        # 检查必填字段
+        required_fields = ['case_id', 'title', 'test_steps']
+        for case in cases:
+            if not isinstance(case, dict):
+                return False, "用例应该是对象格式"
+
+            for field in required_fields:
+                if field not in case:
+                    return False, f"用例缺少必填字段: {field}"
+
+        return True, "数据有效"
+
+    def validate_test_results(self, data: Any) -> Tuple[bool, str]:
+        """验证测试结果数据
+
+        Args:
+            data: 测试结果数据
+
+        Returns:
+            元组 (is_valid: bool, error_message: str)
+        """
+        if data is None:
+            return False, "数据为空"
+
+        if not isinstance(data, dict):
+            return False, "测试结果应该是对象格式"
+
+        if 'results' not in data:
+            return False, "缺少 results 字段"
+
+        return True, "数据有效"
+
+    def validate_output_dir(self, dir_path: str) -> Tuple[bool, str]:
+        """验证输出目录
+
+        Args:
+            dir_path: 目录路径
+
+        Returns:
+            元组 (is_valid: bool, error_message: str)
+        """
+        path = Path(dir_path)
+
+        if path.exists() and not path.is_dir():
+            return False, f"路径不是目录: {dir_path}"
+
+        if not path.exists():
+            try:
+                path.mkdir(parents=True, exist_ok=True)
+                return True, "目录已创建"
+            except Exception as e:
+                return False, f"无法创建目录: {e}"
+
+        return True, "目录有效"
