@@ -1,12 +1,16 @@
 ---
 name: Allure 报告生成
-status: open
+status: in-progress
 created: 2025-12-25T17:55:38Z
-updated: 2025-12-25T17:55:38Z
+updated: 2025-12-26T09:07:24Z
 github: "https://github.com/qianmai-healthy/Interface-test-script/issues/11"
 depends_on: ["010"]
 parallel: false
 deprecated: false
+documentation:
+  analysis: .claude/epics/api-test-framework/issues/11/analysis.md
+  progress: .claude/epics/api-test-framework/issues/11/progress.md
+  tests: .claude/epics/api-test-framework/issues/11/tests/
 ---
 
 # Allure 报告生成
