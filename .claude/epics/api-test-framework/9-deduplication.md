@@ -1,12 +1,16 @@
 ---
 name: 用例去重、合并与清理
-status: open
+status: completed
 created: 2025-12-25T17:55:38Z
-updated: 2025-12-25T17:55:38Z
+updated: 2025-12-26T07:15:49Z
 github: "https://github.com/qianmai-healthy/Interface-test-script/issues/9"
 depends_on: ["008"]
 parallel: false
 deprecated: false
+documentation:
+  analysis: .claude/epics/api-test-framework/issues/9/analysis.md
+  progress: .claude/epics/api-test-framework/issues/9/progress.md
+  tests: tests/nodes/test_deduplicator.py
 ---
 
 # 用例去重、合并与清理
