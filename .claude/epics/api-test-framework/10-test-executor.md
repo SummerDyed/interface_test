@@ -1,12 +1,16 @@
 ---
 name: 测试执行引擎
-status: open
+status: in-progress
 created: 2025-12-25T17:55:38Z
-updated: 2025-12-25T17:55:38Z
+updated: 2025-12-26T08:21:09Z
 github: "https://github.com/qianmai-healthy/Interface-test-script/issues/10"
 depends_on: ["009"]
 parallel: false
 deprecated: false
+documentation:
+  analysis: .claude/epics/api-test-framework/issues/10/analysis.md
+  progress: .claude/epics/api-test-framework/issues/10/progress.md
+  tests: tests/nodes/
 ---
 
 # 测试执行引擎
