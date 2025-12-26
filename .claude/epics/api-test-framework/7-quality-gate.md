@@ -1,12 +1,16 @@
 ---
 name: 质量门禁与重试机制
-status: open
+status: in-progress
 created: 2025-12-25T17:55:38Z
-updated: 2025-12-25T17:55:38Z
+updated: 2025-12-26T03:28:29Z
 github: "https://github.com/qianmai-healthy/Interface-test-script/issues/7"
 depends_on: ["006"]
 parallel: false
 deprecated: false
+documentation:
+  analysis: .claude/epics/api-test-framework/issues/7/analysis.md
+  progress: .claude/epics/api-test-framework/issues/7/progress.md
+  tests: tests/test_quality_gate.py
 ---
 
 # 质量门禁与重试机制
