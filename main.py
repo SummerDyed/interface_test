@@ -7,7 +7,6 @@
 
 import argparse
 import sys
-from pathlib import Path
 
 from src.config_loader import ConfigLoader
 from src.entry_validator import EntryValidator
@@ -35,9 +34,17 @@ def main():
   python main.py scheduler start --mode daily
   python main.py scheduler stop
   python main.py scheduler status
+  python main.py scheduler run-now
         """
     )
 
+    # 添加子命令解析器
+    subparsers = parser.add_subparsers(
+        dest='command',
+        description='可用命令'
+    )
+
+    # --entry 选项用于普通入口模式
     parser.add_argument(
         '--entry',
         type=str,
@@ -57,12 +64,8 @@ def main():
         help='指定输出目录（可选）'
     )
 
-    parser.add_argument(
-        'command',
-        nargs='?',
-        choices=['scheduler'],
-        help='子命令'
-    )
+    # 添加 scheduler 子命令
+    add_scheduler_parser(subparsers)
 
     args = parser.parse_args()
 
@@ -72,6 +75,47 @@ def main():
         handle_entry(args)
     else:
         parser.print_help()
+
+
+def add_scheduler_parser(subparsers):
+    """添加调度器子命令解析器
+
+    Args:
+        subparsers: 子命令解析器
+    """
+    scheduler_parser = subparsers.add_parser(
+        'scheduler',
+        help='定时任务调度器命令'
+    )
+
+    scheduler_subparsers = scheduler_parser.add_subparsers(
+        dest='subcommand',
+        help='调度器子命令'
+    )
+
+    # start 命令
+    start_parser = scheduler_subparsers.add_parser(
+        'start',
+        help='启动调度器'
+    )
+    start_parser.add_argument(
+        '--mode',
+        choices=['daily', 'weekly', 'custom'],
+        help='调度模式'
+    )
+    start_parser.add_argument(
+        '--schedule',
+        help='Cron 表达式（如 "0 2 * * *"）'
+    )
+
+    # stop 命令
+    scheduler_subparsers.add_parser('stop', help='停止调度器')
+
+    # status 命令
+    scheduler_subparsers.add_parser('status', help='查看调度器状态')
+
+    # run-now 命令
+    scheduler_subparsers.add_parser('run-now', help='立即执行一次任务')
 
 
 def handle_entry(args):
@@ -379,8 +423,11 @@ def handle_scheduler(args):
     try:
         from scheduler.cli import handle_scheduler_command
         handle_scheduler_command(args)
-    except ImportError:
-        print("错误: 调度器模块尚未实现")
+    except ImportError as e:
+        print(f"错误: 调度器模块导入失败: {e}")
+        sys.exit(1)
+    except Exception as e:
+        print(f"错误: 调度器执行失败: {e}")
         sys.exit(1)
 
 

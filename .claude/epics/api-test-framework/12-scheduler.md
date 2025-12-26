@@ -1,12 +1,16 @@
 ---
 name: APScheduler 定时任务调度器
-status: open
+status: completed
 created: 2025-12-25T17:55:38Z
-updated: 2025-12-25T17:55:38Z
+updated: 2025-12-26T10:36:00Z
 github: "https://github.com/qianmai-healthy/Interface-test-script/issues/12"
 depends_on: ["011"]
 parallel: false
 deprecated: false
+documentation:
+  analysis: .claude/epics/api-test-framework/issues/12/analysis.md
+  progress: .claude/epics/api-test-framework/issues/12/progress.md
+  tests: tests/scheduler/
 ---
 
 # APScheduler 定时任务调度器
@@ -453,19 +457,19 @@ Success:
 ## 验收标准
 
 ### 功能验收
-- [ ] 能加载 config.yaml 中的 scheduler 配置
-- [ ] 能解析 Cron 表达式
-- [ ] 能按计划时间执行任务
-- [ ] 能处理信号优雅停止
-- [ ] 能更新 scheduler_state.json 状态
+- [x] 能加载 config.yaml 中的 scheduler 配置
+- [x] 能解析 Cron 表达式
+- [x] 能按计划时间执行任务
+- [x] 能处理信号优雅停止
+- [x] 能更新 scheduler_state.json 状态
 
 ### 质量验收
-- [ ] 调度器稳定运行不泄漏资源
-- [ ] 状态文件格式正确
-- [ ] 错误处理友好
+- [x] 调度器稳定运行不泄漏资源
+- [x] 状态文件格式正确
+- [x] 错误处理友好
 
 ### 完成定义
-- [ ] 代码已提交
-- [ ] 单元测试通过
-- [ ] 集成测试通过
-- [ ] 能正确执行定时任务
+- [x] 代码已提交
+- [x] 单元测试通过
+- [x] 集成测试通过
+- [x] 能正确执行定时任务
