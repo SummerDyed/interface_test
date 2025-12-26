@@ -131,3 +131,134 @@ class TestStateManager:
             updated_updated = updated_status.get("updated_at")
 
             assert updated_updated is not None
+
+
+class TestEnhancedStateManager:
+    """EnhancedStateManager 测试类"""
+
+    def test_init(self):
+        """测试初始化"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = os.path.join(tmpdir, "test_state.json")
+            history_dir = os.path.join(tmpdir, "history")
+
+            from scheduler.state import EnhancedStateManager
+            state = EnhancedStateManager(state_file, history_dir)
+
+            assert Path(state_file).exists()
+            assert Path(history_dir).exists()
+
+    def test_get_statistics(self):
+        """测试获取统计信息"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = os.path.join(tmpdir, "test_state.json")
+            history_dir = os.path.join(tmpdir, "history")
+
+            from scheduler.state import EnhancedStateManager
+            state = EnhancedStateManager(state_file, history_dir)
+
+            stats = state.get_statistics()
+            assert stats["total_executions"] == 0
+            assert stats["successes"] == 0
+            assert stats["failures"] == 0
+            assert stats["success_rate"] == 0
+
+    def test_increment_execution_success(self):
+        """测试增加成功执行计数"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = os.path.join(tmpdir, "test_state.json")
+            history_dir = os.path.join(tmpdir, "history")
+
+            from scheduler.state import EnhancedStateManager
+            state = EnhancedStateManager(state_file, history_dir)
+
+            state.increment_execution(True)
+
+            stats = state.get_statistics()
+            assert stats["total_executions"] == 1
+            assert stats["successes"] == 1
+            assert stats["failures"] == 0
+
+    def test_increment_execution_failure(self):
+        """测试增加失败执行计数"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = os.path.join(tmpdir, "test_state.json")
+            history_dir = os.path.join(tmpdir, "history")
+
+            from scheduler.state import EnhancedStateManager
+            state = EnhancedStateManager(state_file, history_dir)
+
+            state.increment_execution(False)
+
+            stats = state.get_statistics()
+            assert stats["total_executions"] == 1
+            assert stats["successes"] == 0
+            assert stats["failures"] == 1
+
+    def test_get_snapshot(self):
+        """测试获取状态快照"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = os.path.join(tmpdir, "test_state.json")
+            history_dir = os.path.join(tmpdir, "history")
+
+            from scheduler.state import EnhancedStateManager
+            state = EnhancedStateManager(state_file, history_dir)
+
+            snapshot = state.get_snapshot()
+            assert snapshot.status == "stopped"
+            assert snapshot.mode == "daily"
+            assert snapshot.execution_count == 0
+
+    def test_save_snapshot(self):
+        """测试保存快照到历史"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = os.path.join(tmpdir, "test_state.json")
+            history_dir = os.path.join(tmpdir, "history")
+
+            from scheduler.state import EnhancedStateManager
+            state = EnhancedStateManager(state_file, history_dir)
+
+            state.increment_execution(True)
+            history = state.get_history()
+
+            assert len(history) >= 1
+
+    def test_clear_history(self):
+        """测试清理历史记录"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = os.path.join(tmpdir, "test_state.json")
+            history_dir = os.path.join(tmpdir, "history")
+
+            from scheduler.state import EnhancedStateManager
+            state = EnhancedStateManager(state_file, history_dir)
+
+            state.increment_execution(True)
+            state.increment_execution(True)
+
+            assert len(state.get_history()) > 0
+
+            state.clear_history()
+            assert len(state.get_history()) == 0
+
+
+class TestStateSnapshot:
+    """StateSnapshot 测试类"""
+
+    def test_create_snapshot(self):
+        """测试创建快照"""
+        from scheduler.state import StateSnapshot
+
+        snapshot = StateSnapshot(
+            timestamp="2025-12-26T10:00:00",
+            status="running",
+            mode="daily",
+            schedule="0 2 * * *",
+            execution_count=5,
+            success_count=4,
+            failed_count=1,
+        )
+
+        assert snapshot.status == "running"
+        assert snapshot.execution_count == 5
+        assert snapshot.success_count == 4
+        assert snapshot.failed_count == 1

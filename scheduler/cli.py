@@ -66,7 +66,7 @@ def handle_stop():
 
 def handle_status():
     """处理 status 命令"""
-    from .state import StateManager
+    from .state import StateManager, EnhancedStateManager
     from pathlib import Path
 
     state_file = Path("scheduler_state.json")
@@ -74,30 +74,61 @@ def handle_status():
         print("[Scheduler] 状态未知（未找到状态文件）")
         return
 
-    state = StateManager(str(state_file))
-    status = state.get_status()
+    # 优先使用 EnhancedStateManager 获取统计信息
+    try:
+        enhanced_state = EnhancedStateManager(str(state_file))
+        status = enhanced_state.get_status()
+        stats = enhanced_state.get_statistics()
+    except Exception:
+        # 回退到基础 StateManager
+        state = StateManager(str(state_file))
+        status = state.get_status()
+        stats = {
+            "total_executions": status.get("execution_count", 0),
+            "successes": status.get("success_count", 0),
+            "failures": status.get("failed_count", 0),
+            "success_rate": 0,
+        }
 
-    print("[Scheduler] 调度器状态:")
+    print("=" * 50)
+    print("调度器状态")
+    print("=" * 50)
     print(f"  状态: {status.get('status', 'unknown')}")
-    print(f"  模式: {status.get('mode', 'unknown')}")
-    print(f"  Cron: {status.get('schedule', 'unknown')}")
-    print(f"  时区: {status.get('timezone', 'unknown')}")
-
+    print(f"  模式: {status.get('mode', 'daily')}")
+    print(f"  Cron: {status.get('schedule', '0 2 * * *')}")
+    print(f"  时区: {status.get('timezone', 'Asia/Shanghai')}")
+    print()
+    print("执行信息")
+    print("-" * 50)
     next_run = status.get('next_run')
     if next_run:
         print(f"  下次执行: {next_run}")
+    else:
+        print("  下次执行: N/A")
 
     last_run = status.get('last_run')
     if last_run:
         print(f"  最后执行: {last_run}")
+    else:
+        print("  最后执行: N/A")
 
     last_result = status.get('last_result')
     if last_result:
-        print(f"  执行结果: {last_result}")
+        print(f"  最后结果: {last_result}")
+    else:
+        print("  最后结果: N/A")
+    print()
+    print("统计信息")
+    print("-" * 50)
+    print(f"  总执行次数: {stats['total_executions']}")
+    print(f"  成功次数: {stats['successes']}")
+    print(f"  失败次数: {stats['failures']}")
+    print(f"  成功率: {stats['success_rate']}%")
+    print("=" * 50)
 
     error_message = status.get('error_message')
     if error_message:
-        print(f"  错误信息: {error_message}")
+        print(f"\n错误信息: {error_message}")
 
 
 def handle_run_now():
