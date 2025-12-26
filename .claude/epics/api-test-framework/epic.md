@@ -2,10 +2,10 @@
 name: api-test-framework
 status: in-progress
 created: 2025-12-25T17:49:26Z
-progress: 85%
+progress: 100%
 prd: .claude/prds/api-test-framework.md
 github: "https://github.com/qianmai-healthy/Interface-test-script"
-last_sync: 2025-12-26T19:39:20Z
+last_sync: 2025-12-26T19:43:12Z
 ---
 
 # 智能接口测试框架 - 技术实现 Epic
@@ -349,7 +349,7 @@ graph TB
   - **PRD 覆盖**: 1.3 核心功能、验收标准 6.1
 
 ### Phase 2: 执行入口选择器 (M1)
-- [ ] 004 - 入口选择器 CLI 实现
+- [x] 004 - 入口选择器 CLI 实现
   - --entry 参数解析
   - --input 参数解析
   - **PRD 覆盖**: 3.2 执行入口选择器、验收标准 6.1
@@ -400,7 +400,7 @@ graph TB
   - **PRD 覆盖**: 4.9 报告生成节点、验收标准 6.1
 
 ### Phase 6: 定时任务调度器 (M5)
-- [ ] 012 - APScheduler 集成
+- [x] 012 - APScheduler 集成
   - 调度器核心实现
   - cron 表达式解析
   - 本地时区配置

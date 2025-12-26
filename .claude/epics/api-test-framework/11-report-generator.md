@@ -1,8 +1,8 @@
 ---
 name: Allure 报告生成
-status: in-progress
+status: closed
 created: 2025-12-25T17:55:38Z
-updated: 2025-12-26T09:07:24Z
+updated: 2025-12-26T09:13:28Z
 github: "https://github.com/qianmai-healthy/Interface-test-script/issues/11"
 depends_on: ["010"]
 parallel: false
