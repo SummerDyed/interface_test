@@ -1,12 +1,18 @@
 ---
 name: 四类用例生成器
-status: open
+status: in-progress
 created: 2025-12-25T17:55:38Z
-updated: 2025-12-25T17:55:38Z
+updated: 2025-12-26T04:50:00Z
 github: "https://github.com/qianmai-healthy/Interface-test-script/issues/8"
 depends_on: ["007"]
 parallel: false
 deprecated: false
+documentation:
+  analysis: .claude/epics/api-test-framework/issues/8/analysis.md
+  progress: .claude/epics/api-test-framework/issues/8/progress.md
+  tests: tests/nodes/test_generators.py
+last_sync: 2025-12-26T04:50:00Z
+completion: 100%
 ---
 
 # 四类用例生成器
