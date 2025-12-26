@@ -1,9 +1,10 @@
 ---
 issue: 8
 started: 2025-12-26T03:54:12Z
-status: in_progress
+status: closed
 last_sync: 2025-12-26T04:50:00Z
 completion: 100%
+closed_at: 2025-12-26T06:41:07Z
 ---
 
 # Issue #8 进度

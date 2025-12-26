@@ -1,8 +1,8 @@
 ---
 name: 四类用例生成器
-status: completed
+status: closed
 created: 2025-12-25T17:55:38Z
-updated: 2025-12-26T14:40:00Z
+updated: 2025-12-26T06:41:07Z
 github: "https://github.com/qianmai-healthy/Interface-test-script/issues/8"
 depends_on: ["007"]
 parallel: false
@@ -13,6 +13,7 @@ documentation:
   tests: tests/nodes/test_generators.py
 last_sync: 2025-12-26T04:50:00Z
 completion: 100%
+closed_at: 2025-12-26T06:41:07Z
 ---
 
 # 四类用例生成器
