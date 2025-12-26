@@ -2,10 +2,10 @@
 name: api-test-framework
 status: in-progress
 created: 2025-12-25T17:49:26Z
-progress: 77%
+progress: 85%
 prd: .claude/prds/api-test-framework.md
 github: "https://github.com/qianmai-healthy/Interface-test-script"
-last_sync: 2025-12-26T09:07:24Z
+last_sync: 2025-12-26T19:39:20Z
 ---
 
 # 智能接口测试框架 - 技术实现 Epic
@@ -332,12 +332,12 @@ graph TB
 ## 6. 任务分解预览
 
 ### Phase 1: 基础框架 (M0)
-- [ ] 001 - 项目初始化与依赖配置
+- [x] 001 - 项目初始化与依赖配置
   - 创建 requirements.txt
   - 配置 Python 环境
   - **PRD 覆盖**: 5.1 技术栈、5.2 依赖清单
 
-- [ ] 002 - 配置文件实现 (config.yaml)
+- [x] 002 - 配置文件实现 (config.yaml)
   - 实现配置加载器
   - 支持环境变量解析
   - **PRD 覆盖**: 4.3 配置文件、验收标准 6.1
@@ -366,14 +366,14 @@ graph TB
   - 输出文件生成
   - **PRD 覆盖**: 4.4 接口文档清洗节点、验收标准 6.1
 
-- [ ] 007 - 质量门禁与重试机制
+- [x] 007 - 质量门禁与重试机制
   - 质量评分解析
   - 重试逻辑 (≤3次)
   - 终止条件处理
   - **PRD 覆盖**: 4.5 质量门禁节点、验收标准 6.1
 
 ### Phase 4: 测试用例生成 (M3)
-- [ ] 008 - 四类用例生成器
+- [x] 008 - 四类用例生成器
   - 等价类划分节点
   - 边界值分析节点
   - 正常流测试节点
@@ -394,7 +394,7 @@ graph TB
   - 结果记录
   - **PRD 覆盖**: 4.8 测试执行节点、验收标准 6.1
 
-- [ ] 011 - Allure 报告生成
+- [x] 011 - Allure 报告生成
   - 结果转换 XML
   - Allure 命令调用
   - **PRD 覆盖**: 4.9 报告生成节点、验收标准 6.1
@@ -406,7 +406,7 @@ graph TB
   - 本地时区配置
   - **PRD 覆盖**: 3.3 定时任务调度器、验收标准 6.1
 
-- [ ] 013 - 状态持久化与通知
+- [x] 013 - 状态持久化与通知
   - scheduler_state.json 管理
   - Webhook 通知
   - start/stop/status/run-now 命令

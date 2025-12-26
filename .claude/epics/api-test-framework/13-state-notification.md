@@ -1,8 +1,8 @@
 ---
 name: 状态持久化与 Webhook 通知
-status: completed
+status: closed
 created: 2025-12-25T17:55:38Z
-updated: 2025-12-26T12:15:00Z
+updated: 2025-12-26T19:39:20Z
 github: "https://github.com/qianmai-healthy/Interface-test-script/issues/13"
 depends_on: ["012"]
 parallel: false
