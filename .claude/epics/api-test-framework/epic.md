@@ -2,7 +2,7 @@
 name: api-test-framework
 status: in-progress
 created: 2025-12-25T17:49:26Z
-progress: 62%
+progress: 69%
 prd: .claude/prds/api-test-framework.md
 github: "https://github.com/qianmai-healthy/Interface-test-script"
 last_sync: 2025-12-26T06:41:07Z
@@ -380,7 +380,7 @@ graph TB
   - 异常流测试节点
   - **PRD 覆盖**: 4.6 测试用例生成节点、验收标准 6.1
 
-- [ ] 009 - 用例去重、合并与清理
+- [x] 009 - 用例去重、合并与清理
   - 用例去重逻辑
   - 文件合并为 combined.json
   - 原始文件删除

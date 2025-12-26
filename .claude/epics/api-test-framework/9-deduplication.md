@@ -1,8 +1,8 @@
 ---
 name: 用例去重、合并与清理
-status: completed
+status: closed
 created: 2025-12-25T17:55:38Z
-updated: 2025-12-26T07:15:49Z
+updated: 2025-12-26T07:24:35Z
 github: "https://github.com/qianmai-healthy/Interface-test-script/issues/9"
 depends_on: ["008"]
 parallel: false
