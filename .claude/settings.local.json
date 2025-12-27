@@ -2,7 +2,13 @@
   "permissions": {
     "allow": [
       "Bash(powershell:*)",
-      "Bash(git clone:*)"
+      "Bash(git clone:*)",
+      "Bash(python -m pytest:*)",
+      "Bash(git push:*)",
+      "Bash(python:*)",
+      "Bash(git checkout:*)",
+      "Bash(git add:*)",
+      "Bash(git commit -m:*)"
     ]
   }
 }

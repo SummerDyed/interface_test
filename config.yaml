@@ -1,37 +1,123 @@
-# 大模型配置
 llm:
-  provider: minimax  # 大模型厂商 (minimax/openai/claude)
-  model: abab6.5-chat  # 模型名称
-  api_key: "${MINIMAX_API_KEY}"  # API密钥（支持环境变量）
-
-# 认证配置
+  provider: minimax
+  model: abab6.5-chat
+  api_key: eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJHcm91cE5hbWUiOiLoib7moZDpm6giLCJVc2VyTmFtZSI6IuiJvuahkOmbqCIsIkFjY291bnQiOiIiLCJTdWJqZWN0SUQiOiIxOTg1Mjk2MzE2MDgyNjkyOTI3IiwiUGhvbmUiOiIxNzY0MDQ2MDc4MyIsIkdyb3VwSUQiOiIxOTg1Mjk2MzE2MDc0MzA0MzE5IiwiUGFnZU5hbWUiOiIiLCJNYWlsIjoiMTc2NDA0NjA3ODNAMTYzLmNvbSIsIkNyZWF0ZVRpbWUiOiIyMDI1LTEyLTEyIDE5OjE5OjQ2IiwiVG9rZW5UeXBlIjoxLCJpc3MiOiJtaW5pbWF4In0.C_UeOMKwJkqnmxhTAs73CReMbnwOP83Ww0B737vSsyZ6xlQzOWcSXK0W0W7K2JO64f49SYX7yMXbACDJP4wH5XSNEXydDBZA9mmU_M9Tsgl0OLKxS85D1i02cR9o2QumangJTWxOI7cKhuZkhmPshBQK5pq6Li1OcbHwRJoiw24qahGna_lyYHIENqVe3okNMEK08y5qM86OQmxtlBxeLhRSDkgg0Er7t0AutKR3gJx5haDp76bPOK1nqVIqXmEvkiLkPScEuJgosX2Kofqm_PghU306hqdhx2h0e_Rdtuj91R6sJATpZMES6AwVY9a4qN2Nb_8eVf6pmTp0UscZng
 auth:
-  default_token: "${DEFAULT_TOKEN}"  # 默认认证令牌
-  token_header: "Authorization"  # Token header 名称
-  token_prefix: "Bearer "  # Token 前缀
-
-# 测试配置
+  default_token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjksInJuU3RyIjoiRXdwQlhYUGQxREJtV0F0cExwSEwzcHVjTUp4cTJXMGkifQ.91gNBXM5oXYYDcJzgZLibnn2rBTEQbDs2W_ZZeQMh5Y
+  token_header: Authorization
+  token_prefix: 'Bearer '
 test:
   retry:
-    max_attempts: 3  # 重试上限
-    quality_threshold: 0.9  # 质量门禁阈值（清洗）
-    case_quality_threshold: 0.8  # 测试用例质量阈值
-
-# 执行入口配置
+    max_attempts: 3
+    quality_threshold: 0.9
+    case_quality_threshold: 0.8
+  # 未声明的状态码自动补充规则
+  implicit_status_codes:
+    enabled: true
+    # 全局通用状态码（适用于所有接口）
+    global_errors:
+      - code: 400
+        description: 请求参数错误
+      - code: 401
+        description: 未认证或认证过期
+      - code: 403
+        description: 权限不足
+      - code: 500
+        description: 服务器内部错误
+    # 按接口类型/标签匹配的状态码规则
+    type_rules:
+      # 认证相关接口 (1000-1099)
+      - tags:
+          - "auth"
+          - "login"
+          - "认证"
+          - "登录"
+          - "token"
+        codes:
+          - code: 1000
+            description: 用户未登录
+          - code: 1001
+            description: 手机号格式无效
+          - code: 1002
+            description: 验证码已过期
+          - code: 1003
+            description: 验证码错误
+          - code: 1007
+            description: 账号已冻结
+          - code: 1008
+            description: 账号已注销
+      # 微信认证相关接口 (1110-1129)
+      - tags:
+          - "wechat"
+          - "微信"
+          - "weixin"
+        codes:
+          - code: 1110
+            description: 微信授权失败
+          - code: 1111
+            description: 获取微信用户信息失败
+          - code: 1112
+            description: 该微信已绑定其他手机号
+          - code: 1113
+            description: 未绑定微信
+      # 实名认证相关接口 (1120-1139)
+      - tags:
+          - "realname"
+          - "实名"
+          - "idcard"
+          - "身份证"
+        codes:
+          - code: 1120
+            description: 已完成实名认证
+          - code: 1121
+            description: 实名认证审核中
+          - code: 1122
+            description: 身份证号格式无效
+          - code: 1123
+            description: 用户需年满18周岁
+          - code: 1124
+            description: 身份证已过期
+          - code: 1125
+            description: 身份证识别失败
+      # 文件操作相关接口 (600-699)
+      - tags:
+          - "file"
+          - "upload"
+          - "下载"
+          - "文件"
+        codes:
+          - code: 601
+            description: 文件上传失败
+          - code: 602
+            description: 文件下载失败
+          - code: 603
+            description: 文件不存在
+          - code: 604
+            description: 文件格式不支持
+          - code: 605
+            description: 文件大小超出限制
+      # 订单相关接口 (1200-1299)
+      - tags:
+          - "order"
+          - "订单"
+          - "order"
+        codes:
+          - code: 1200
+            description: 订单无法取消
+          - code: 1201
+            description: 订单不存在
 entry:
-  default: api_documents  # 默认入口
+  default: api_documents
   allowed:
-    - api_documents   # 完整流程
-    - cleaned_data    # 从清洗数据开始
-    - test_cases      # 从测试用例开始
-    - test_results    # 从测试结果开始
-
-# 定时任务配置
+  - api_documents
+  - cleaned_data
+  - test_cases
+  - test_results
 scheduler:
-  enabled: false                   # 是否启用定时任务（默认关闭）
-  timezone: "Asia/Shanghai"        # 时区
-  mode: daily                      # 预设模式
-  schedule: "0 2 * * *"            # Cron 表达式
+  enabled: false
+  timezone: Asia/Shanghai
+  mode: daily
+  schedule: 0 2 * * *
   notification:
-    enabled: false                 # 是否启用通知
-    webhook_url: ""                # Webhook 地址
+    enabled: false
+    webhook_url: ''

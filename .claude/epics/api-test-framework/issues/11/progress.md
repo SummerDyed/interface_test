@@ -1,12 +1,13 @@
 ---
 issue: "11"
 started: 2025-12-26T08:45:32Z
-status: in_progress
-last_sync: 2025-12-26T09:06:09Z
-completion: 85%
+status: closed
+updated: 2025-12-26T17:22:59Z
+last_sync: 2025-12-26T17:22:59Z
+completion: 100%
 ---
 
-<!-- SYNCED: 2025-12-26T09:06:09Z -->
+<!-- SYNCED: 2025-12-26T17:22:59Z -->
 
 # Issue #11 Progress
 
@@ -41,4 +42,8 @@ completion: 85%
 - ✅ 报告生成器 (report_generator.py) - 完成
 - ✅ 单元测试 (24 tests) - 全部通过
 - ✅ Linting - 10.00/10
-- ⏸️ 等待提交和团队审查
+- ✅ 代码已提交 - 5e53c97
+- ⏸️ 等待团队审查
+
+## Commits
+- 5e53c97 - Issue #11: Allure 报告生成 (代码提交完成)

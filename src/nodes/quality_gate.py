@@ -28,6 +28,15 @@ class QualityGate:
     # 默认最大重试次数
     MAX_RETRY = 3
 
+    # 默认未声明的状态码配置
+    DEFAULT_IMPLICIT_STATUS_CODES = [
+        {"code": 400, "description": "请求参数错误"},
+        {"code": 401, "description": "未认证或认证过期"},
+        {"code": 403, "description": "权限不足"},
+        {"code": 404, "description": "资源不存在"},
+        {"code": 500, "description": "服务器内部错误"},
+    ]
+
     # 系统提示词模板
     SYSTEM_PROMPT = """你是一个数据质量评估专家，请对以下API清洗结果进行质量评分。
 
@@ -70,6 +79,15 @@ class QualityGate:
         self.max_retry = config.get('test', {}).get('retry', {}).get(
             'max_attempts', self.MAX_RETRY
         )
+        # 加载未声明状态码配置
+        implicit_config = config.get('test', {}).get('implicit_status_codes', {})
+        self.implicit_status_enabled = implicit_config.get('enabled', True)
+        # 全局通用错误码（适用于所有接口）
+        self.global_errors = implicit_config.get(
+            'global_errors', self.DEFAULT_IMPLICIT_STATUS_CODES
+        )
+        # 按类型匹配的错误码规则
+        self.type_rules = implicit_config.get('type_rules', [])
 
     def check(
         self,
@@ -164,16 +182,142 @@ class QualityGate:
 
         return "\n".join(summary_parts)
 
+    def _get_output_filename(self, cleaned_data: List[Dict[str, Any]]) -> Path:
+        """根据清洗数据生成输出文件名
+
+        命名规则: cleaned_{文档核心名称}.json
+        优先使用:
+        1. filename 字段（原始文件名去除扩展名）
+        2. 第一个接口的 endpoint_path
+
+        Args:
+            cleaned_data: 清洗后的数据
+
+        Returns:
+            输出文件路径
+        """
+        output_dir = Path("cleaned_data")
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        # 尝试从数据中获取源文件名
+        source_name = ""
+        if cleaned_data:
+            first_api = cleaned_data[0]
+            # 优先使用 filename 字段
+            filename = first_api.get('filename', '')
+            if filename:
+                # 去除扩展名
+                source_name = Path(filename).stem
+            else:
+                # 使用 endpoint_path 生成名称
+                endpoint = first_api.get('endpoint_path', '')
+                if endpoint:
+                    # 清理路径，生成简洁名称
+                    source_name = endpoint.replace('/', '_').strip('_')
+
+        if source_name:
+            # 生成文件名: cleaned_{核心名称}.json
+            output_file = output_dir / f"cleaned_{source_name}.json"
+        else:
+            # 回退到时间戳命名
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            output_file = output_dir / f"cleaned_{timestamp}.json"
+
+        return output_file
+
+    def _supplement_status_codes_from_config(
+        self,
+        cleaned_data: List[Dict[str, Any]],
+        source_filename: str = "",
+    ) -> List[Dict[str, Any]]:
+        """根据配置补充缺失的状态码
+
+        策略：
+        1. 补充全局通用状态码（400, 401, 403, 500）到所有接口
+        2. 根据接口的 tags 匹配类型规则，补充对应的业务状态码
+
+        Args:
+            cleaned_data: 清洗后的数据
+            source_filename: 源文件名（用于生成输出文件名）
+
+        Returns:
+            补充后的数据
+        """
+        if not self.implicit_status_enabled:
+            return cleaned_data
+
+        # 提取全局通用状态码
+        global_codes = [str(item['code']) for item in self.global_errors]
+
+        supplemented = []
+        for api in cleaned_data:
+            api = api.copy()  # 避免修改原始数据
+            existing_codes = api.get('response_status_codes', [])
+
+            # 确保response_status_codes是列表
+            if not isinstance(existing_codes, list):
+                existing_codes = []
+                api['response_status_codes'] = existing_codes
+
+            # 将现有状态码转换为字符串集合
+            existing_code_set = set(str(code) for code in existing_codes)
+
+            # 步骤1: 补充全局通用状态码
+            missing_global = []
+            for code in global_codes:
+                if code not in existing_code_set:
+                    missing_global.append(int(code))
+
+            # 步骤2: 根据 tags 匹配类型规则
+            api_tags = api.get('tags', [])
+            if isinstance(api_tags, str):
+                api_tags = [api_tags]
+
+            matched_type_codes = []
+            for rule in self.type_rules:
+                rule_tags = rule.get('tags', [])
+                # 检查是否有任一标签匹配
+                if any(tag in api_tags for tag in rule_tags):
+                    for code_info in rule.get('codes', []):
+                        code_str = str(code_info['code'])
+                        if code_str not in existing_code_set and code_str not in matched_type_codes:
+                            matched_type_codes.append(code_str)
+
+            # 合并所有需要补充的状态码
+            all_missing_codes = missing_global + [int(c) for c in matched_type_codes]
+
+            if all_missing_codes:
+                # 合并现有状态码和缺失的状态码，统一转换为int
+                all_codes = list(set(
+                    int(str(c)) for c in existing_codes + all_missing_codes
+                ))
+                all_codes.sort()  # 排序使结果更整洁
+                api['response_status_codes'] = all_codes
+
+                # 记录补充的类型
+                supplement_types = []
+                if missing_global:
+                    supplement_types.append("全局")
+                if matched_type_codes:
+                    matched_desc = [c for c in matched_type_codes]
+                    supplement_types.append(f"业务({','.join(matched_desc)})")
+
+                print(f"  补充 [{','.join(supplement_types)}] {all_missing_codes} -> {api.get('endpoint_path', 'N/A')}")
+
+            supplemented.append(api)
+
+        return supplemented
+
     def _retry_with_improvements(
         self,
-        cleaned_data: List[Dict[str, Any]],  # pylint: disable=unused-argument
+        cleaned_data: List[Dict[str, Any]],
         quality_result: Dict[str, Any],
         retry_count: int,
     ) -> bool:
-        """根据改进建议重试
+        """根据改进建议补充缺失信息并重试
 
         Args:
-            cleaned_data: 清洗后的数据（当前未使用，预留扩展）
+            cleaned_data: 清洗后的数据
             quality_result: 质量评估结果
             retry_count: 当前重试次数
 
@@ -185,18 +329,95 @@ class QualityGate:
 
         print(f"发现问题: {', '.join(issues) if issues else '无'}")
         print(f"改进建议: {', '.join(recommendations) if recommendations else '无'}")
+        print(f"触发增强重试 ({retry_count + 2}/{self.max_retry})...")
 
-        # 调用数据清洗节点进行重试
-        from src.nodes.data_cleaner import DataCleaner
+        # 第一步：使用配置补充缺失的状态码
+        improved_data = self._supplement_status_codes_from_config(cleaned_data)
+        print("已根据配置补充状态码")
 
-        print(f"触发重试 ({retry_count + 2}/{self.max_retry})...")
-
-        # 重试会重新调用数据清洗
-        cleaner = DataCleaner(self.config, self.llm_client)
-        new_data = cleaner.run()
+        # 第二步：让LLM推断其他缺失信息（认证方式、响应示例等）
+        improved_data = self._enhance_with_inferred_info(improved_data, issues)
 
         # 递归检查
-        return self.check(new_data, retry_count + 1)
+        return self.check(improved_data, retry_count + 1)
+
+    def _enhance_with_inferred_info(
+        self,
+        cleaned_data: List[Dict[str, Any]],
+        issues: List[str],
+    ) -> List[Dict[str, Any]]:
+        """根据发现的问题让LLM推断缺失信息
+
+        Args:
+            cleaned_data: 清洗后的数据
+            issues: 发现的问题列表
+
+        Returns:
+            增强后的数据
+        """
+        # 构建问题摘要
+        issues_summary = "\n".join(f"- {issue}" for issue in issues) if issues else "数据不完整，需要补充参数说明和响应示例"
+
+        # 将数据转换为文本用于LLM
+        data_text = json.dumps(cleaned_data, ensure_ascii=False, indent=2)
+
+        # 提示词，明确要求保留原始字段名
+        system_prompt = """你是一个API数据增强专家。根据原始API数据，补充缺失的字段信息。
+
+必须遵守的规则：
+1. 只输出JSON数组，不要任何其他文字
+2. 必须保持原有字段名不变，包括：
+   - endpoint_path (端点路径)
+   - http_method (HTTP方法)
+   - endpoint_summary (端点概要)
+   - endpoint_description (端点描述)
+   - request_parameters (请求参数)
+   - response_status_codes (响应状态码)
+3. 只在原有数据基础上添加新字段，不要修改或删除原有字段
+4. 新字段名称使用下划线命名法 (snake_case)
+5. 推断要合理，符合RESTful API设计规范"""
+
+        user_prompt = f"""请为以下API数据补充缺失字段：
+
+原始数据：
+{data_text}
+
+发现问题（需要补充）：
+{issues_summary}
+
+请返回增强后的JSON数组，只添加缺失的信息，保持所有原有字段完全不变。"""
+
+        try:
+            # 使用chat方法获取原始响应，降低temperature减少随机性
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ]
+            raw_response = self.llm_client.chat(messages, temperature=0.3)
+
+            # 提取JSON
+            extracted = self.llm_client._extract_json(raw_response)
+
+            # 解析JSON
+            result = json.loads(extracted)
+
+            if isinstance(result, list):
+                # 生成输出文件名（使用源文件名）
+                output_file = self._get_output_filename(cleaned_data)
+                with open(output_file, 'w', encoding='utf-8') as f:
+                    json.dump(result, f, ensure_ascii=False, indent=2)
+                print(f"已增强数据，覆盖保存到: {output_file}")
+                return result
+            else:
+                print("增强结果格式异常，使用原数据")
+                return cleaned_data
+
+        except json.JSONDecodeError as e:
+            print(f"JSON解析失败: {e}，使用原数据")
+            return cleaned_data
+        except Exception as e:
+            print(f"增强过程出错: {e}，使用原数据")
+            return cleaned_data
 
     def _log_quality_result(
         self,

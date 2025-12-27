@@ -45,13 +45,15 @@ class LLMClient:
     def chat(
         self,
         messages: List[Dict[str, str]],
-        temperature: float = 0.7
+        temperature: float = 0.7,
+        max_tokens: int = 2048
     ) -> str:
         """发送聊天请求
 
         Args:
             messages: 消息列表，每条消息包含 role 和 content
             temperature: 温度参数，控制输出随机性
+            max_tokens: 最大生成token数
 
         Returns:
             模型返回的文本内容
@@ -60,6 +62,7 @@ class LLMClient:
             model=self.model,
             messages=messages,
             temperature=temperature,
+            max_tokens=max_tokens,
         )
         return response.choices[0].message.content or ""
 
@@ -89,13 +92,41 @@ class LLMClient:
         # 提取 JSON 内容
         content = self._extract_json(content)
 
-        # 解析 JSON
-        return json.loads(content)
+        # 尝试解析 JSON，如果失败则尝试修复
+        try:
+            result = json.loads(content)
+            if isinstance(result, dict):
+                return result
+            elif isinstance(result, list):
+                # 如果返回的是数组，尝试找第一个包含所需字段的对象
+                for item in result:
+                    if isinstance(item, dict) and 'quality_score' in item:
+                        return item
+                raise json.JSONDecodeError("No dict with quality_score found", content, 0)
+            else:
+                raise json.JSONDecodeError("Expected dict or list", content, 0)
+        except json.JSONDecodeError:
+            # 尝试找到有效的 JSON 对象部分
+            try:
+                # 尝试找到 {...} 部分
+                for match in re.finditer(r'\{[^{}]*\}', content, re.DOTALL):
+                    candidate = match.group()
+                    try:
+                        result = json.loads(candidate)
+                        if isinstance(result, dict) and 'quality_score' in result:
+                            return result
+                    except json.JSONDecodeError:
+                        continue
+            except:
+                pass
+            # 重新抛出原始错误
+            raise
 
     def _extract_json(self, content: str) -> str:
         """从模型返回内容中提取 JSON
 
-        支持从 markdown 代码块或纯文本中提取 JSON。
+        支持从 markdown 代码块或纯文本中提取 JSON 对象或数组。
+        优先提取对象，其次是数组。
 
         Args:
             content: 模型返回的原始内容
@@ -121,11 +152,82 @@ class LLMClient:
         if code_block_match:
             return code_block_match.group(1).strip()
 
-        # 尝试直接解析整个内容
-        content = content.strip()
+        # 优先尝试找到JSON对象 {...}
+        obj_match = self._find_matching_bracket(content, '{', '}')
+        if obj_match:
+            obj_start = content.find(obj_match)
+            # 找到数组开始位置，看哪个先出现
+            arr_match = self._find_matching_bracket(content, '[', ']')
+            if arr_match:
+                arr_start = content.find(arr_match)
+                if obj_start < arr_start:
+                    return obj_match.strip()
+                else:
+                    return arr_match.strip()
+            else:
+                return obj_match.strip()
 
-        # 移除可能的前后缀文本
-        content = re.sub(r'^[\s\S]*?\{', '{', content)
-        content = re.sub(r'\}[\s\S]*$', '}', content)
+        # 如果没有对象，尝试找到JSON数组 [...]
+        if arr_match:
+            return arr_match.strip()
 
-        return content
+        # 直接返回整个内容
+        return content.strip()
+
+    def _find_matching_bracket(self, text: str, open_char: str, close_char: str) -> str:
+        """找到匹配的括号内容
+
+        优先返回最外层的匹配括号。
+
+        Args:
+            text: 要搜索的文本
+            open_char: opening bracket
+            close_char: closing bracket
+
+        Returns:
+            匹配到的内容，或空字符串
+        """
+        # 找到所有开括号的位置
+        candidates = []
+        i = 0
+        while i < len(text):
+            if text[i] == open_char:
+                depth = 0
+                in_string = False
+                string_char = None
+                j = i
+                max_iter = len(text)  # 防止无限循环
+
+                while j < len(text) and max_iter > 0:
+                    max_iter -= 1
+                    char = text[j]
+
+                    if in_string:
+                        if char == '\\' and j + 1 < len(text):
+                            j += 2
+                            continue
+                        if char == string_char:
+                            in_string = False
+                            string_char = None
+                    else:
+                        if char in ['"', "'"]:
+                            in_string = True
+                            string_char = char
+                        elif char == open_char:
+                            depth += 1
+                        elif char == close_char:
+                            depth -= 1
+                            if depth == 0:
+                                candidates.append((i, j))
+                                break
+                    j += 1
+            i += 1
+
+        if not candidates:
+            return ""
+
+        # 返回最外层的匹配（按长度排序，取最长的）
+        candidates.sort(key=lambda x: x[1] - x[0])
+        start, end = candidates[-1]
+
+        return text[start:end+1]

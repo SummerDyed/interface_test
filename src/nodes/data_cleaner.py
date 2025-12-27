@@ -24,42 +24,26 @@ class DataCleaner:
     """
 
     # 系统提示词模板
-    SYSTEM_PROMPT = """你是一个数据清洗专家，请将API文档转换为以下JSON格式：
+    SYSTEM_PROMPT = """你是一个数据清洗专家，请将API文档转换为JSON数组格式。
 
-每条记录应包含以下字段：
+每条记录包含字段：
 - doc_id: 文档批次ID
 - filename: 原始文件名
-- file_type: 文件类型（yaml/json/md）
-- file_hash: 文件MD5哈希值
-- document_format: 文档格式（openapi/postman/markdown）
-- api_version: API版本
+- file_type: 文件类型
+- document_format: 文档格式
 - endpoint_path: 端点路径
-- http_method: HTTP方法（GET/POST/PUT/DELETE/PATCH）
-- endpoint_summary: 端点简要描述
-- endpoint_description: 端点详细描述
-- request_parameters: 请求参数列表
-- request_body_schema: 请求体Schema
-- request_body_example: 请求体示例
-- authentication_type: 认证类型
-- authentication_details: 认证详情
-- response_status_codes: 响应状态码列表
-- response_schemas: 响应Schema
-- response_examples: 响应示例
-- error_codes: 错误码列表
+- http_method: HTTP方法
+- endpoint_summary: 简要描述
+- request_parameters: 请求参数列表（数组格式）
+- response_status_codes: 响应状态码列表（数组格式）
 - tags: 标签列表
 - category: 分类
-- completeness_score: 完整性评分（0-100）
-- validation_errors: 验证错误列表
-- uploaded_at: 上传时间
-- created_at: 创建时间
-- updated_at: 更新时间
 
 要求：
 1. 提取所有端点，每个端点一个JSON对象
-2. 所有JSON字段用标准格式
+2. 输出纯JSON数组，不要用```json包裹
 3. HTTP方法用大写
-4. 计算完整性评分（0-100）
-5. 输出数组格式
+4. request_parameters必须是数组
 """
 
     def __init__(
@@ -118,12 +102,15 @@ class DataCleaner:
             for error in errors:
                 print(f"  - {error}")
 
-        # 生成输出文件名
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-        output_file = self.output_dir / f"cleaned_{timestamp}.json"
-
-        # 保存结果
+        # 生成输出文件名（使用第一个文档的文件名）
         if all_interfaces:
+            source_name = all_interfaces[0].get('filename', '')
+            if source_name:
+                output_file = self.output_dir / f"cleaned_{Path(source_name).stem}.json"
+            else:
+                timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                output_file = self.output_dir / f"cleaned_{timestamp}.json"
+
             with open(output_file, 'w', encoding='utf-8') as f:
                 json.dump(all_interfaces, f, ensure_ascii=False, indent=2)
             print(f"\n数据清洗完成")
@@ -183,12 +170,20 @@ class DataCleaner:
         # 构建提示词
         user_prompt = f"请分析以下{file_path.name}文件并转换为标准JSON格式：\n\n{content}"
 
-        # 调用 LLM
-        result = self.llm_client.structured_output(
-            self.SYSTEM_PROMPT,
-            user_prompt,
-            "包含所有端点的JSON数组"
-        )
+        # 调用 LLM (使用 chat 方法直接获取 JSON)
+        messages = [
+            {"role": "system", "content": self.SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt}
+        ]
+        response = self.llm_client.chat(messages, temperature=0.3)
+        json_content = self.llm_client._extract_json(response)
+
+        # 解析 JSON
+        try:
+            result = json.loads(json_content)
+        except json.JSONDecodeError:
+            print(f"警告: JSON解析失败，使用空数组")
+            result = []
 
         # 处理结果
         interfaces = result if isinstance(result, list) else [result]

@@ -1,6 +1,9 @@
 ---
 issue: "11"
 created: 2025-12-26T08:38:46Z
+status: closed
+updated: 2025-12-26T17:22:59Z
+closed_at: 2025-12-26T17:22:59Z
 ---
 
 # Issue #11 Analysis
@@ -9,7 +12,7 @@ created: 2025-12-26T08:38:46Z
 
 **Task**: Allure 报告生成 (Allure Report Generator)
 
-**Status**: open (等待实现)
+**Status**: closed (已完成)
 
 **Depends on**: Issue #010 (测试执行引擎)
 
