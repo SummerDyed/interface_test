@@ -37,16 +37,19 @@ class TestExecutor:
         """
         self.config = config
         self.llm_client = llm_client
+        self.timeout = config.get('test', {}).get('http_timeout', 30)
         self.http_executor = HTTPExecutor(config)
         self.response_analyzer = ResponseAnalyzer(config, llm_client)
         self.results_dir = Path("test_results")
         self.timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
-    def run(self, combined_data: Dict[str, Any]) -> Dict[str, Any]:
+    def run(self, combined_data: Dict[str, Any], test_source_file: str = '', test_result_files: List[str] = None) -> Dict[str, Any]:
         """执行测试用例
 
         Args:
-            combined_data: 合并后的测试用例数据
+            combined_data: 合并后的测试用例数据（支持 list 或 dict 格式）
+            test_source_file: 测试用例源文件路径
+            test_result_files: 用例文件列表（用于生成对应的结果文件）
 
         Returns:
             测试结果，包含 results 和 summary
@@ -56,13 +59,52 @@ class TestExecutor:
         # 确保结果目录存在
         self.results_dir.mkdir(parents=True, exist_ok=True)
 
-        # 获取测试用例
-        test_cases = combined_data.get('test_cases', [])
+        # 获取测试用例（支持 list 或 dict 格式）
+        if isinstance(combined_data, list):
+            test_cases = combined_data
+        else:
+            test_cases = combined_data.get('test_cases', [])
+
         if not test_cases:
             print("警告: 测试用例为空")
             return self._empty_result()
 
         print(f"测试用例总数: {len(test_cases)}")
+
+        # 如果有多个用例文件，为每个文件生成对应的结果文件
+        if test_result_files and len(test_result_files) > 1:
+            print(f"检测到 {len(test_result_files)} 个用例文件，逐一执行...")
+            all_results = []
+            for result_file in test_result_files:
+                print(f"  执行用例文件: {result_file}")
+                # 从文件名获取对应的用例
+                file_cases = self._load_cases_from_file(result_file)
+                if file_cases:
+                    file_results = self._execute_parallel(file_cases)
+                    all_results.extend(file_results)
+                    # 为每个文件生成对应的结果文件
+                    self._save_individual_result(result_file, file_results)
+            # 生成总体摘要
+            summary = self._generate_summary(all_results, len(all_results))
+            output_data = {
+                'results': all_results,
+                'summary': summary,
+                'generated_at': datetime.utcnow().isoformat(),
+                'test_cases_files': test_result_files,
+                'timestamp': self.timestamp,
+            }
+            self._print_summary(summary)
+            return output_data
+
+        # 原有逻辑：单个文件或合并的用例
+        # 确定源文件名
+        if test_source_file:
+            source_file = test_source_file
+        elif test_result_files and len(test_result_files) == 1:
+            # 只有一个用例文件时，使用该文件名
+            source_file = test_result_files[0]
+        else:
+            source_file = combined_data.get('test_cases_file', '') if isinstance(combined_data, dict) else ''
 
         # 并行执行测试
         results = self._execute_parallel(test_cases)
@@ -75,7 +117,7 @@ class TestExecutor:
             'results': results,
             'summary': summary,
             'generated_at': datetime.utcnow().isoformat(),
-            'test_cases_file': combined_data.get('source_file', 'combined.json'),
+            'test_cases_file': source_file,
             'timestamp': self.timestamp,
         }
 
@@ -86,6 +128,72 @@ class TestExecutor:
         self._print_summary(summary)
 
         return output_data
+
+    def _load_cases_from_file(self, file_path: str) -> List[Dict[str, Any]]:
+        """从文件加载测试用例
+
+        Args:
+            file_path: 用例文件路径（支持相对路径和绝对路径）
+
+        Returns:
+            测试用例列表
+        """
+        import json
+        import os
+        try:
+            # 如果是相对路径，尝试添加 test_cases/ 目录前缀
+            full_path = file_path
+            if not os.path.isabs(file_path):
+                # 先尝试直接读取
+                if not os.path.exists(file_path):
+                    # 尝试添加 test_cases/ 前缀
+                    test_cases_dir = self.results_dir.parent / 'test_cases'
+                    full_path = str(test_cases_dir / os.path.basename(file_path))
+            else:
+                full_path = file_path
+
+            with open(full_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data.get('test_cases', [])
+            return data if isinstance(data, list) else []
+        except Exception as e:
+            print(f"    加载用例文件失败: {e} (尝试路径: {full_path})")
+            return []
+
+    def _save_individual_result(self, test_file: str, results: List[Dict[str, Any]]) -> None:
+        """保存单个用例文件对应的结果文件
+
+        Args:
+            test_file: 用例文件名
+            results: 执行结果列表
+        """
+        import os
+        import json
+
+        # 从用例文件名生成结果文件名
+        basename = os.path.basename(test_file)
+        name = os.path.splitext(basename)[0]
+        # cases_xxx -> results_xxx
+        if name.startswith('cases_'):
+            name = name[6:]
+        output_filename = f"results_{name}.json"
+        output_file = self.results_dir / output_filename
+
+        # 生成摘要
+        summary = self._generate_summary(results, len(results))
+
+        output_data = {
+            'results': results,
+            'summary': summary,
+            'generated_at': datetime.utcnow().isoformat(),
+            'test_cases_file': test_file,
+            'timestamp': self.timestamp,
+        }
+
+        with open(output_file, 'w', encoding='utf-8') as f:
+            json.dump(output_data, f, ensure_ascii=False, indent=2)
+        print(f"    -> 结果保存: {output_file}")
 
     def _execute_parallel(self, test_cases: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """并行执行测试用例
@@ -112,10 +220,10 @@ class TestExecutor:
                 try:
                     result = future.result()
                     results.append(result)
-                    symbol = '✓' if result['passed'] else '✗'
-                    print(f"  [{symbol}] {case_id}")
+                    symbol = '[PASS]' if result['passed'] else '[FAIL]'
+                    print(f"  {symbol} {case_id}")
                 except Exception as e:
-                    print(f"  [✗] {case_id} - 执行异常: {e}")
+                    print(f"  [FAIL] {case_id} - 执行异常: {e}")
                     results.append({
                         'case_id': case_id,
                         'title': case.get('title', ''),
@@ -131,34 +239,63 @@ class TestExecutor:
         """执行单个测试用例
 
         Args:
-            test_case: 测试用例
+            test_case: 测试用例（支持 test_steps 或 request 格式）
 
         Returns:
             用例执行结果
         """
         case_id = test_case.get('case_id', 'Unknown')
+
+        # 支持两种格式：test_steps 或 request+expected
         test_steps = test_case.get('test_steps', [])
+        request = test_case.get('request', {})
+        expected = test_case.get('expected', {})
 
         step_results = []
         all_passed = True
         first_failure_reason = None
 
-        for step in test_steps:
-            # 执行 HTTP 请求
-            try:
-                execution_result = self.http_executor.execute_request(step)
-            except Exception as e:
-                execution_result = {
-                    'success': False,
-                    'error': f"HTTP 请求异常: {str(e)}",
-                    'status_code': None,
-                    'body': None,
-                    'duration_ms': 0,
-                }
+        # 如果有 test_steps，使用旧格式
+        if test_steps:
+            for step in test_steps:
+                try:
+                    execution_result = self.http_executor.execute_request(step)
+                except Exception as e:
+                    execution_result = {
+                        'success': False,
+                        'error': f"HTTP 请求异常: {str(e)}",
+                        'status_code': None,
+                        'body': None,
+                        'duration_ms': 0,
+                    }
 
-            # 调用 LLM 分析响应
+                if execution_result.get('success', False):
+                    analysis = self.response_analyzer.analyze(test_case, execution_result)
+                else:
+                    analysis = {
+                        'passed': False,
+                        'reason': execution_result.get('error', 'Unknown error'),
+                        'actual_result': '',
+                    }
+
+                step_result = {
+                    'step': step.get('step', ''),
+                    'execution': execution_result,
+                    'analysis': analysis,
+                }
+                step_results.append(step_result)
+
+                if not analysis.get('passed', False):
+                    all_passed = False
+                    if first_failure_reason is None:
+                        first_failure_reason = analysis.get('reason', '')
+        # 使用 request + expected 新格式
+        elif request:
+            execution_result = self._execute_request(request)
+
+            # 分析响应
             if execution_result.get('success', False):
-                analysis = self.response_analyzer.analyze(test_case, execution_result)
+                analysis = self._analyze_response(test_case, expected, execution_result)
             else:
                 analysis = {
                     'passed': False,
@@ -167,16 +304,13 @@ class TestExecutor:
                 }
 
             step_result = {
-                'step': step.get('step', ''),
+                'step': 'request',
                 'execution': execution_result,
                 'analysis': analysis,
             }
             step_results.append(step_result)
-
-            if not analysis.get('passed', False):
-                all_passed = False
-                if first_failure_reason is None:
-                    first_failure_reason = analysis.get('reason', '')
+            all_passed = analysis.get('passed', False)
+            first_failure_reason = analysis.get('reason', '')
 
         return {
             'case_id': case_id,
@@ -186,6 +320,475 @@ class TestExecutor:
             'step_results': step_results,
             'executed_at': datetime.utcnow().isoformat(),
         }
+
+    def _execute_request(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        """执行 request 格式的 HTTP 请求
+
+        Args:
+            request: 请求对象，包含 method, url, headers, params, body
+
+        Returns:
+            执行结果字典
+        """
+        import requests
+        import time
+
+        method = request.get('method', 'GET')
+        url = request.get('url', '')
+        headers = request.get('headers', {})
+        params = request.get('params', {})
+        body = request.get('body')
+
+        # 替换 ${TOKEN} 占位符
+        if headers.get('Authorization') == 'Bearer ${TOKEN}':
+            auth_config = self.config.get('auth', {})
+            token = auth_config.get('default_token', '')
+            headers = dict(headers)
+            headers['Authorization'] = f"Bearer {token}"
+
+        # 构建请求头
+        request_headers = {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json',
+        }
+        request_headers.update(headers)
+
+        start_time = time.time()
+
+        try:
+            if method == 'GET':
+                response = requests.get(url, headers=request_headers, params=params, timeout=self.timeout)
+            elif method == 'POST':
+                response = requests.post(url, headers=request_headers, json=body, params=params, timeout=self.timeout)
+            elif method == 'PUT':
+                response = requests.put(url, headers=request_headers, json=body, params=params, timeout=self.timeout)
+            elif method == 'DELETE':
+                response = requests.delete(url, headers=request_headers, params=params, timeout=self.timeout)
+            elif method == 'PATCH':
+                response = requests.patch(url, headers=request_headers, json=body, params=params, timeout=self.timeout)
+            else:
+                return {
+                    'success': False,
+                    'status_code': None,
+                    'body': None,
+                    'error': f"不支持的 HTTP 方法: {method}",
+                    'duration_ms': 0,
+                }
+
+            duration_ms = int((time.time() - start_time) * 1000)
+
+            return {
+                'success': True,
+                'status_code': response.status_code,
+                'headers': dict(response.headers),
+                'body': response.text,
+                'error': None,
+                'duration_ms': duration_ms,
+            }
+
+        except requests.exceptions.Timeout:
+            return {
+                'success': False,
+                'status_code': None,
+                'body': None,
+                'error': '请求超时',
+                'duration_ms': 0,
+            }
+        except requests.exceptions.ConnectionError as e:
+            return {
+                'success': False,
+                'status_code': None,
+                'body': None,
+                'error': f"连接错误: {str(e)}",
+                'duration_ms': 0,
+            }
+        except Exception as e:
+            return {
+                'success': False,
+                'status_code': None,
+                'body': None,
+                'error': f"未知错误: {str(e)}",
+                'duration_ms': 0,
+            }
+
+    def _analyze_response(
+        self, test_case: Dict[str, Any], expected: Dict[str, Any], execution_result: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """分析 response 是否符合预期
+
+        Args:
+            test_case: 测试用例
+            expected: 预期结果
+            execution_result: 执行结果
+
+        Returns:
+            分析结果
+        """
+        expected_status = expected.get('status_code', 200)
+        expected_response = expected.get('response', {})
+        actual_status = execution_result.get('status_code')
+        actual_body = execution_result.get('body', '')
+
+        # 解析响应体
+        try:
+            actual_response = json.loads(actual_body)
+        except (json.JSONDecodeError, TypeError):
+            actual_response = actual_body
+
+        # 步骤1：检查状态码
+        if actual_status != expected_status:
+            return {
+                'passed': False,
+                'reason': f"状态码不匹配: 预期 {expected_status}, 实际 {actual_status}",
+                'actual_result': f"status={actual_status}",
+            }
+
+        # 步骤2：验证响应数据规则（如果 expected 包含响应验证规则）
+        if expected_response:
+            # 解析 data 部分（兼容多种响应格式）
+            data = actual_response
+            if isinstance(actual_response, dict):
+                data = actual_response.get('data', actual_response)
+
+            # 验证 data 字段的结构和内容
+            if 'data' in expected_response and expected_response['data']:
+                data_rules = expected_response['data']
+
+                # 兼容通用格式：data 是字符串（如 "exists", "array_length>=1"）
+                if isinstance(data_rules, str):
+                    rule = data_rules
+                    # 根据 data 的实际类型应用通用规则
+                    if data is None:
+                        # data 为 null，检查规则是否是 "exists"（应该失败）
+                        if rule == 'exists':
+                            return {
+                                'passed': False,
+                                'reason': f"字段 data 不存在或为 null",
+                                'actual_result': f"data=null",
+                            }
+                    elif isinstance(data, dict):
+                        # data 是对象
+                        if rule == 'exists':
+                            # 验证 data 对象存在且非空
+                            if len(data) == 0:
+                                return {
+                                    'passed': False,
+                                    'reason': f"字段 data 为空对象",
+                                    'actual_result': f"data={{}}",
+                                }
+                            # data 存在且有内容，验证通过
+                        elif rule.startswith('array_length'):
+                            # 对象不能验证 array_length
+                            return {
+                                'passed': False,
+                                'reason': f"data 是对象，不能使用 array_length 规则",
+                                'actual_result': f"data_type=object",
+                            }
+                        else:
+                            # 其他规则（如 ">0"）应用于 data 本身
+                            rule_result = self._validate_field_value('data', data, rule, {'data': data})
+                            if rule_result:
+                                return rule_result
+                    elif isinstance(data, list):
+                        # data 是数组
+                        if rule == 'exists':
+                            # 验证数组存在（空数组也算存在）
+                            pass
+                        elif rule.startswith('array_length'):
+                            # 解析 array_length 规则
+                            import re
+                            match = re.match(r'array_length(>=|<=|>|<)?(\d+)', rule)
+                            if match:
+                                op = match.group(1) or '=='
+                                threshold = int(match.group(2))
+                                actual_len = len(data)
+                                if op == '>=':
+                                    if actual_len < threshold:
+                                        return {
+                                            'passed': False,
+                                            'reason': f"数组长度不满足 >= {threshold}: 实际 {actual_len}",
+                                            'actual_result': f"array_length={actual_len}",
+                                        }
+                                elif op == '<=':
+                                    if actual_len > threshold:
+                                        return {
+                                            'passed': False,
+                                            'reason': f"数组长度不满足 <= {threshold}: 实际 {actual_len}",
+                                            'actual_result': f"array_length={actual_len}",
+                                        }
+                                elif op == '>':
+                                    if actual_len <= threshold:
+                                        return {
+                                            'passed': False,
+                                            'reason': f"数组长度不满足 > {threshold}: 实际 {actual_len}",
+                                            'actual_result': f"array_length={actual_len}",
+                                        }
+                                elif op == '<':
+                                    if actual_len >= threshold:
+                                        return {
+                                            'passed': False,
+                                            'reason': f"数组长度不满足 < {threshold}: 实际 {actual_len}",
+                                            'actual_result': f"array_length={actual_len}",
+                                        }
+                                elif op == '==':
+                                    if actual_len != threshold:
+                                        return {
+                                            'passed': False,
+                                            'reason': f"数组长度不满足 == {threshold}: 实际 {actual_len}",
+                                            'actual_result': f"array_length={actual_len}",
+                                        }
+                            else:
+                                return {
+                                    'passed': False,
+                                    'reason': f"无效的 array_length 规则: {rule}",
+                                    'actual_result': f"invalid_rule={rule}",
+                                }
+                        else:
+                            # 其他规则应用于数组长度
+                            try:
+                                rule_result = self._validate_field_value('data', len(data), rule, {'data': len(data)})
+                                if rule_result:
+                                    return rule_result
+                            except (ValueError, TypeError):
+                                return {
+                                    'passed': False,
+                                    'reason': f"无法将规则 '{rule}' 应用于数组",
+                                    'actual_result': f"rule_error",
+                                }
+                elif isinstance(data_rules, dict):
+                    # 原有逻辑：data 是字典，包含具体字段验证规则
+                    if isinstance(data, dict):
+                        for field, rule in data_rules.items():
+                            field_value = data.get(field)
+                            rule_result = self._validate_field_value(field, field_value, rule, data)
+                            if rule_result:
+                                return rule_result
+                    elif isinstance(data, list):
+                        # data 是数组的情况
+                        for field, rule in data_rules.items():
+                            if field == 'total':
+                                rule_result = self._validate_field_value(field, len(data), rule, {'total': len(data)})
+                                if rule_result:
+                                    return rule_result
+                            elif field == 'items' or field == 'nurses' or field == 'list':
+                                rule_result = self._validate_field_value(field, data, rule, {field: data})
+                                if rule_result:
+                                    return rule_result
+
+            # 验证 contains（必须包含某些字段）- 兼容旧格式
+            if 'contains' in expected_response and expected_response['contains']:
+                if isinstance(data, list) and len(data) == 0:
+                    return {
+                        'passed': False,
+                        'reason': "预期返回非空数据列表，但实际返回空列表",
+                        'actual_result': f"data=[]",
+                    }
+
+            # 验证 min_items（最少数据条数）- 兼容旧格式
+            min_items = expected_response.get('min_items', 0)
+            if isinstance(data, list) and len(data) < min_items:
+                return {
+                    'passed': False,
+                    'reason': f"返回数据不足: 预期>= {min_items} 条，实际 {len(data)} 条",
+                    'actual_result': f"items={len(data)}",
+                }
+
+            # 验证 fields_required（必须包含的字段）- 兼容旧格式
+            fields_required = expected_response.get('fields_required', [])
+            if fields_required and isinstance(data, list) and len(data) > 0:
+                first_item = data[0] if isinstance(data[0], dict) else {}
+                missing_fields = [f for f in fields_required if f not in first_item]
+                if missing_fields:
+                    return {
+                        'passed': False,
+                        'reason': f"响应缺少必填字段: {missing_fields}",
+                        'actual_result': f"keys={list(first_item.keys())}",
+                    }
+
+            # 验证 code 字段（兼容多种成功码约定）
+            expected_code = expected_response.get('code')
+            if expected_code is not None:
+                actual_code = actual_response.get('code', actual_response.get('errno'))
+                # 兼容处理：成功时 code 可能是 0 或 200
+                success_codes = [0, 200]
+                # 如果期望的是成功（code >= 0），检查实际 code 是否在成功码列表中
+                if isinstance(expected_code, (int, float)) and expected_code >= 0:
+                    if actual_code not in success_codes:
+                        return {
+                            'passed': False,
+                            'reason': f"响应 code 不在成功码范围内: 预期 {success_codes}, 实际 {actual_code}",
+                            'actual_result': f"code={actual_code}",
+                        }
+                elif actual_code != expected_code:
+                    return {
+                        'passed': False,
+                        'reason': f"响应 code 不匹配: 预期 {expected_code}, 实际 {actual_code}",
+                        'actual_result': f"code={actual_code}",
+                    }
+
+            # 验证 message 字段（部分匹配）
+            expected_message = expected_response.get('message', '')
+            if expected_message:
+                actual_message = actual_response.get('message', actual_response.get('msg', ''))
+                if isinstance(actual_message, str) and expected_message not in actual_message:
+                    return {
+                        'passed': False,
+                        'reason': f"响应 message 不匹配: 预期包含 '{expected_message}'",
+                        'actual_result': f"message={actual_message}",
+                    }
+
+        # 所有验证通过
+        return {
+            'passed': True,
+            'reason': f"验证通过",
+            'actual_result': f"status={actual_status}, data_type={'list' if isinstance(data, list) else 'object'}",
+        }
+
+    def _validate_field_value(self, field: str, field_value: Any, rule: Any, context: Dict) -> Dict[str, Any]:
+        """验证单个字段值是否符合规则
+
+        Args:
+            field: 字段名
+            field_value: 字段实际值
+            rule: 验证规则
+            context: 上下文数据
+
+        Returns:
+            验证失败返回错误信息，成功返回 None
+        """
+        # 确保 rule 是字符串
+        if not isinstance(rule, str):
+            # 如果 rule 是布尔值或数字，转换为字符串处理
+            rule = str(rule)
+
+        # ">0" / "<0" / ">=10" / "<=100" / ">=-5" / "<=1000" - 数值比较
+        if rule.startswith('>='):
+            threshold = float(rule[2:])
+            if field_value is None or float(field_value) < threshold:
+                return {
+                    'passed': False,
+                    'reason': f"字段 {field} 值不满足 >= {threshold}: 实际 {field_value}",
+                    'actual_result': f"{field}={field_value}",
+                }
+        elif rule.startswith('<='):
+            threshold = float(rule[2:])
+            if field_value is None or float(field_value) > threshold:
+                return {
+                    'passed': False,
+                    'reason': f"字段 {field} 值不满足 <= {threshold}: 实际 {field_value}",
+                    'actual_result': f"{field}={field_value}",
+                }
+        elif rule.startswith('>'):
+            threshold = float(rule[1:])
+            if field_value is None or float(field_value) <= threshold:
+                return {
+                    'passed': False,
+                    'reason': f"字段 {field} 值不满足 > {threshold}: 实际 {field_value}",
+                    'actual_result': f"{field}={field_value}",
+                }
+        elif rule.startswith('<'):
+            threshold = float(rule[1:])
+            if field_value is None or float(field_value) >= threshold:
+                return {
+                    'passed': False,
+                    'reason': f"字段 {field} 值不满足 < {threshold}: 实际 {field_value}",
+                    'actual_result': f"{field}={field_value}",
+                }
+
+        # "exists" - 字段必须存在且非空
+        elif rule == 'exists':
+            if field_value is None:
+                return {
+                    'passed': False,
+                    'reason': f"字段 {field} 不存在或为 null",
+                    'actual_result': f"{field}=null",
+                }
+
+        # "not_empty" - 非空字符串/数组
+        elif rule == 'not_empty':
+            if field_value is None:
+                return {
+                    'passed': False,
+                    'reason': f"字段 {field} 为空",
+                    'actual_result': f"{field}=null",
+                }
+            if isinstance(field_value, str) and len(field_value.strip()) == 0:
+                return {
+                    'passed': False,
+                    'reason': f"字段 {field} 为空字符串",
+                    'actual_result': f"{field}=''",
+                }
+            if isinstance(field_value, (list, dict)) and len(field_value) == 0:
+                return {
+                    'passed': False,
+                    'reason': f"字段 {field} 为空数组/对象",
+                    'actual_result': f"{field}={field_value}",
+                }
+
+        # "len>=N" / "len<=N" - 长度比较
+        elif rule.startswith('len>='):
+            threshold = int(rule[5:])
+            actual_len = len(field_value) if field_value is not None else 0
+            if actual_len < threshold:
+                return {
+                    'passed': False,
+                    'reason': f"字段 {field} 长度不满足 >= {threshold}: 实际 {actual_len}",
+                    'actual_result': f"{field}.len={actual_len}",
+                }
+        elif rule.startswith('len<='):
+            threshold = int(rule[5:])
+            actual_len = len(field_value) if field_value is not None else 0
+            if actual_len > threshold:
+                return {
+                    'passed': False,
+                    'reason': f"字段 {field} 长度不满足 <= {threshold}: 实际 {actual_len}",
+                    'actual_result': f"{field}.len={actual_len}",
+                }
+
+        # "array_length>=N" - 数组长度比较
+        elif rule.startswith('array_length>='):
+            threshold = int(rule[14:])
+            if not isinstance(field_value, (list, tuple)):
+                return {
+                    'passed': False,
+                    'reason': f"字段 {field} 不是数组类型",
+                    'actual_result': f"{field} type={type(field_value).__name__}",
+                }
+            if len(field_value) < threshold:
+                return {
+                    'passed': False,
+                    'reason': f"数组 {field} 长度不满足 >= {threshold}: 实际 {len(field_value)}",
+                    'actual_result': f"{field}.len={len(field_value)}",
+                }
+
+        # "in:val1,val2,val3" - 值必须在枚举中
+        elif rule.startswith('in:'):
+            enum_values = rule[3:].split(',')
+            if field_value not in enum_values:
+                return {
+                    'passed': False,
+                    'reason': f"字段 {field} 值必须在 [{', '.join(enum_values)}] 中: 实际 {field_value}",
+                    'actual_result': f"{field}={field_value}",
+                }
+
+        # "regex:PATTERN" - 正则匹配
+        elif rule.startswith('regex:'):
+            import re
+            pattern = rule[6:]
+            if not isinstance(field_value, str):
+                return {
+                    'passed': False,
+                    'reason': f"字段 {field} 不是字符串类型，无法匹配正则",
+                    'actual_result': f"{field} type={type(field_value).__name__}",
+                }
+            if not re.match(pattern, field_value):
+                return {
+                    'passed': False,
+                    'reason': f"字段 {field} 不匹配正则 {pattern}",
+                    'actual_result': f"{field}={field_value}",
+                }
+
+        return None  # 验证通过
 
     def _generate_summary(
         self, results: List[Dict[str, Any]], total: int
@@ -215,16 +818,30 @@ class TestExecutor:
         Args:
             output_data: 测试结果数据
         """
-        # 保存带时间戳的版本
-        output_file = self.results_dir / f"results_{self.timestamp}.json"
+        import os
+
+        # 提取源文件名用于命名
+        source_file = output_data.get('test_cases_file', '')
+        if source_file:
+            basename = os.path.basename(source_file)
+            name = os.path.splitext(basename)[0]
+            # 移除 cases_ 前缀以获取核心名称
+            if name.startswith('cases_'):
+                name = name[6:]
+            # 移除 clean_ 或 cleaned_ 前缀
+            if name.startswith('cleaned_'):
+                name = name[8:]
+            elif name.startswith('clean_'):
+                name = name[6:]
+            output_filename = f"results_{name}.json"
+        else:
+            output_filename = f"results_{self.timestamp}.json"
+
+        # 保存结果文件
+        output_file = self.results_dir / output_filename
         with open(output_file, 'w', encoding='utf-8') as f:
             json.dump(output_data, f, ensure_ascii=False, indent=2)
         print(f"测试结果已保存: {output_file}")
-
-        # 保存 latest.json（总是最新）
-        latest_file = self.results_dir / "results.json"
-        with open(latest_file, 'w', encoding='utf-8') as f:
-            json.dump(output_data, f, ensure_ascii=False, indent=2)
 
     def _print_summary(self, summary: Dict[str, Any]) -> None:
         """打印测试摘要

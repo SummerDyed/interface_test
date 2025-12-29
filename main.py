@@ -27,7 +27,7 @@ def main():
 示例:
   python main.py --entry api_documents
   python main.py --entry cleaned_data --input cleaned_data.json
-  python main.py --entry test_cases --input test_cases/combined.json
+  python main.py --entry test_cases --input test_cases/test_cases.json
   python main.py --entry test_results --input results.json
 
 定时任务:
@@ -143,14 +143,18 @@ def handle_entry(args):
         print(f"错误: 加载配置文件失败: {e}")
         sys.exit(1)
 
+    # 初始化 LLM 客户端
+    from src.llm_client import LLMClient
+    llm_client = LLMClient(config)
+
     # 获取跳过节点列表
     skip_nodes = validator.get_skip_nodes(args.entry)
 
     # 执行入口逻辑
-    execute_from_entry(args.entry, args.input, args.output, config, skip_nodes)
+    execute_from_entry(args.entry, args.input, args.output, config, llm_client, skip_nodes)
 
 
-def execute_from_entry(entry_point: str, input_file: str, output_dir: str, config, skip_nodes: list):
+def execute_from_entry(entry_point: str, input_file: str, output_dir: str, config, llm_client, skip_nodes: list):
     """从指定入口开始执行
 
     Args:
@@ -158,11 +162,12 @@ def execute_from_entry(entry_point: str, input_file: str, output_dir: str, confi
         input_file: 输入文件路径
         output_dir: 输出目录
         config: 配置加载器实例
+        llm_client: LLM 客户端实例
         skip_nodes: 需要跳过的节点列表
     """
     if entry_point == 'api_documents':
         # 完整流程
-        execute_full_pipeline(config, skip_nodes)
+        execute_full_pipeline(config, llm_client, skip_nodes)
 
     elif entry_point == 'cleaned_data':
         # 从清洗数据开始，跳过数据清洗和质量门禁
@@ -174,11 +179,11 @@ def execute_from_entry(entry_point: str, input_file: str, output_dir: str, confi
         if cleaned_data is None:
             sys.exit(1)
 
-        # 继续后续流程（测试用例生成、去重、执行、报告）
-        execute_from_cleaned_data(cleaned_data, config, skip_nodes)
+        # 继续后续流程（测试用例生成、执行、报告）
+        execute_from_cleaned_data(cleaned_data, config, llm_client, skip_nodes, input_file)
 
     elif entry_point == 'test_cases':
-        # 从测试用例开始，跳过数据清洗到用例去重
+        # 从测试用例开始，跳过数据清洗到测试用例生成
         print(f"从测试用例开始: {input_file}")
         print(f"跳过节点: {', '.join(skip_nodes) if skip_nodes else '无'}")
 
@@ -188,7 +193,7 @@ def execute_from_entry(entry_point: str, input_file: str, output_dir: str, confi
             sys.exit(1)
 
         # 继续后续流程（测试执行、报告）
-        execute_from_test_cases(test_cases, config, skip_nodes)
+        execute_from_test_cases(test_cases, config, llm_client, skip_nodes, input_file)
 
     elif entry_point == 'test_results':
         # 从测试结果开始，仅生成报告
@@ -204,11 +209,12 @@ def execute_from_entry(entry_point: str, input_file: str, output_dir: str, confi
         generate_report(results, config, output_dir)
 
 
-def execute_full_pipeline(config, skip_nodes: list):
+def execute_full_pipeline(config, llm_client, skip_nodes: list):
     """执行完整测试流程
 
     Args:
         config: 配置加载器实例
+        llm_client: LLM 客户端实例
         skip_nodes: 需要跳过的节点列表
     """
     print("开始执行完整测试流程")
@@ -217,7 +223,7 @@ def execute_full_pipeline(config, skip_nodes: list):
     if 'data_cleaner' not in skip_nodes:
         print("执行数据清洗...")
         from src.nodes.data_cleaner import DataCleaner
-        cleaned_data = DataCleaner(config).run()
+        cleaned_data = DataCleaner(config, llm_client).run()
     else:
         print("跳过数据清洗")
         cleaned_data = None
@@ -225,51 +231,60 @@ def execute_full_pipeline(config, skip_nodes: list):
     if 'quality_gate' not in skip_nodes and cleaned_data is not None:
         print("执行质量门禁检查...")
         from src.nodes.quality_gate import QualityGate
-        if not QualityGate(config).check(cleaned_data):
+        if not QualityGate(config, llm_client).check(cleaned_data):
             print("错误: 数据清洗质量门禁未通过")
             sys.exit(1)
 
-    # 节点3-4: 测试用例生成 + 去重
+    # 节点3: 测试用例生成（综合生成器，自动去重）
     if 'test_generator' not in skip_nodes:
-        print("执行测试用例生成...")
+        print("执行测试用例生成（综合生成器）...")
         from src.nodes.test_generator import TestGenerator
-        test_cases = TestGenerator(config).run_parallel(cleaned_data or [])
+        test_cases_result = TestGenerator(config, llm_client).run(cleaned_data or [])
+        # test_cases_result 是 {'test_cases': [...], 'source_file': 'xxx', 'result_files': ['cases_a.json', 'cases_b.json']}
+        test_cases = test_cases_result.get('test_cases', [])
+        test_source_file = test_cases_result.get('source_file', '')
+        test_result_files = test_cases_result.get('result_files', [])
     else:
         print("跳过测试用例生成")
-        test_cases = None
+        test_cases = []
+        test_source_file = ''
+        test_result_files = []
 
-    if 'case_deduplicator' not in skip_nodes and test_cases is not None:
-        print("执行用例去重...")
-        from src.nodes.case_deduplicator import CaseDeduplicator
-        combined_cases = CaseDeduplicator(config).process(test_cases)
-    else:
-        print("跳过用例去重")
-        combined_cases = None
+    # 节点3.5: 测试用例质量门禁
+    if 'case_quality_gate' not in skip_nodes and test_cases is not None:
+        print("执行测试用例质量门禁检查...")
+        from src.nodes.quality_gate import QualityGate
+        if not QualityGate(config, llm_client).check_test_cases(test_cases):
+            print("错误: 测试用例质量门禁未通过")
+            sys.exit(1)
 
-    # 节点5: 测试执行
+    # 节点4: 测试执行
     if 'test_executor' not in skip_nodes:
         print("执行测试用例...")
         from src.nodes.test_executor import TestExecutor
-        results = TestExecutor(config).run(combined_cases or [])
+        # 传递 result_files 以便为每个用例文件生成对应的结果文件
+        results = TestExecutor(config, llm_client).run(test_cases or [], test_source_file, test_result_files)
     else:
         print("跳过测试执行")
         results = None
 
-    # 节点6: 报告生成
+    # 节点5: 报告生成
     print("生成测试报告...")
     from src.nodes.report_generator import ReportGenerator
-    ReportGenerator(config).run(results or [])
+    ReportGenerator().run(results or [])
 
     print("测试流程执行完成")
 
 
-def execute_from_cleaned_data(cleaned_data, config, skip_nodes: list):
+def execute_from_cleaned_data(cleaned_data, config, llm_client, skip_nodes: list, source_file: str = ''):
     """从清洗数据开始执行后续流程
 
     Args:
         cleaned_data: 清洗后的数据
         config: 配置加载器实例
+        llm_client: LLM 客户端实例
         skip_nodes: 需要跳过的节点列表
+        source_file: 源数据文件路径（用于生成输出文件名）
     """
     print("继续执行后续流程...")
 
@@ -277,72 +292,72 @@ def execute_from_cleaned_data(cleaned_data, config, skip_nodes: list):
     if 'quality_gate' not in skip_nodes:
         print("执行质量门禁检查...")
         from src.nodes.quality_gate import QualityGate
-        if not QualityGate(config).check(cleaned_data):
+        if not QualityGate(config, llm_client).check(cleaned_data):
             print("错误: 数据清洗质量门禁未通过")
             sys.exit(1)
 
     # 测试用例生成
     if 'test_generator' not in skip_nodes:
-        print("执行测试用例生成...")
+        print("执行测试用例生成（综合生成器）...")
         from src.nodes.test_generator import TestGenerator
-        test_cases = TestGenerator(config).run_parallel(cleaned_data)
+        test_cases_result = TestGenerator(config, llm_client).run(cleaned_data, source_file)
+        # test_cases_result 是 {'test_cases': [...], 'source_file': 'xxx', 'result_files': ['cases_a.json', 'cases_b.json']}
+        test_cases = test_cases_result.get('test_cases', []) if isinstance(test_cases_result, dict) else test_cases_result
+        test_result_files = test_cases_result.get('result_files', []) if isinstance(test_cases_result, dict) else []
     else:
         test_cases = None
+        test_result_files = []
 
-    # 用例去重
-    if 'case_deduplicator' not in skip_nodes and test_cases is not None:
-        print("执行用例去重...")
-        from src.nodes.case_deduplicator import CaseDeduplicator
-        combined_cases = CaseDeduplicator(config).process(test_cases)
-    else:
-        combined_cases = None
+    # 测试用例质量门禁
+    if 'case_quality_gate' not in skip_nodes and test_cases is not None:
+        print("执行测试用例质量门禁检查...")
+        from src.nodes.quality_gate import QualityGate
+        if not QualityGate(config, llm_client).check_test_cases(test_cases):
+            print("错误: 测试用例质量门禁未通过")
+            sys.exit(1)
 
     # 测试执行
     if 'test_executor' not in skip_nodes:
         print("执行测试用例...")
         from src.nodes.test_executor import TestExecutor
-        results = TestExecutor(config).run(combined_cases or [])
+        results = TestExecutor(config, llm_client).run(test_cases or [], '', test_result_files)
     else:
         results = None
 
     # 报告生成
-    print("生成测试报告...")
-    from src.nodes.report_generator import ReportGenerator
-    ReportGenerator(config).run(results or [])
+    if 'report_generator' not in skip_nodes:
+        print("生成测试报告...")
+        from src.nodes.report_generator import ReportGenerator
+        ReportGenerator().run(results or [])
 
     print("测试流程执行完成")
 
 
-def execute_from_test_cases(test_cases, config, skip_nodes: list):
+def execute_from_test_cases(test_cases, config, llm_client, skip_nodes: list, test_source_file: str = ''):
     """从测试用例开始执行后续流程
 
     Args:
         test_cases: 测试用例列表
         config: 配置加载器实例
+        llm_client: LLM 客户端实例
         skip_nodes: 需要跳过的节点列表
+        test_source_file: 测试用例源文件路径
     """
     print("继续执行后续流程...")
-
-    # 用例去重
-    if 'case_deduplicator' not in skip_nodes:
-        print("执行用例去重...")
-        from src.nodes.case_deduplicator import CaseDeduplicator
-        combined_cases = CaseDeduplicator(config).process(test_cases)
-    else:
-        combined_cases = test_cases
 
     # 测试执行
     if 'test_executor' not in skip_nodes:
         print("执行测试用例...")
         from src.nodes.test_executor import TestExecutor
-        results = TestExecutor(config).run(combined_cases)
+        results = TestExecutor(config, llm_client).run(test_cases, test_source_file, [])
     else:
         results = None
 
     # 报告生成
-    print("生成测试报告...")
-    from src.nodes.report_generator import ReportGenerator
-    ReportGenerator(config).run(results or [])
+    if 'report_generator' not in skip_nodes:
+        print("生成测试报告...")
+        from src.nodes.report_generator import ReportGenerator
+        ReportGenerator().run(results or [])
 
     print("测试流程执行完成")
 
@@ -410,7 +425,7 @@ def generate_report(results, config, output_dir: str):
         output_dir: 输出目录
     """
     from src.nodes.report_generator import ReportGenerator
-    ReportGenerator(config).run(results or [])
+    ReportGenerator().run(results or [])
 
 
 def handle_scheduler(args):

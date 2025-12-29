@@ -1,0 +1,442 @@
+{
+  "openapi": "3.0.1",
+  "info": {
+    "title": "mall后台系统",
+    "description": "mall后台相关接口文档",
+    "license": {
+      "name": "Apache 2.0",
+      "url": "https://github.com/qianmai-healthy/maiban-center/maiban-health"
+    },
+    "version": "v1.0.0"
+  },
+  "servers": [
+    {
+      "url": "http://172.20.0.14:8082",
+      "description": "Generated server url"
+    }
+  ],
+  "paths": {
+    "/api/v1/nurse/list": {
+      "get": {
+        "tags": [
+          "技师查询"
+        ],
+        "summary": "技师完整信息列表",
+        "description": "查询技师的完整信息，支持按姓名、手机号、认证状态、服务类别、归属类型、注册时间范围等条件筛选。支持按注册时间、评分、接单量等字段排序。返回脱敏后的技师信息，包括基本信息、认证状态、资质证书、服务类别、归属信息等。无需登录认证。",
+        "operationId": "getNurseList",
+        "parameters": [
+          {
+            "name": "request",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/NurseListRequest"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "*/*": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommonResultNurseListResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Authorization": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "NurseListRequest": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "技师姓名(模糊查询)",
+          "example": "张三",
+          "refType": null
+        },
+        "phone": {
+          "pattern": "^1[3-9]\\d{9}$",
+          "type": "string",
+          "description": "手机号(精确查询)",
+          "example": "13800138000",
+          "refType": null
+        },
+        "authStatus": {
+          "type": "string",
+          "description": "认证状态",
+          "example": "approved",
+          "enum": [
+            "pending",
+            "approved",
+            "rejected"
+          ],
+          "refType": null
+        },
+        "categoryId": {
+          "type": "integer",
+          "description": "服务类别ID",
+          "format": "int64",
+          "example": 1,
+          "refType": null
+        },
+        "affiliationType": {
+          "type": "string",
+          "description": "归属类型",
+          "example": "platform",
+          "enum": [
+            "platform",
+            "merchant",
+            "team"
+          ],
+          "refType": null
+        },
+        "startDate": {
+          "type": "string",
+          "description": "注册开始时间(ISO 8601格式)",
+          "example": "2025-01-01T00:00:00",
+          "refType": null
+        },
+        "endDate": {
+          "type": "string",
+          "description": "注册结束时间(ISO 8601格式)",
+          "example": "2025-12-31T23:59:59",
+          "refType": null
+        },
+        "sortBy": {
+          "pattern": "^(createTime|rating|orderCount)$",
+          "type": "string",
+          "description": "排序字段",
+          "example": "createTime",
+          "enum": [
+            "createTime",
+            "rating",
+            "orderCount"
+          ],
+          "refType": null
+        },
+        "sortOrder": {
+          "pattern": "^(asc|desc)$",
+          "type": "string",
+          "description": "排序方向",
+          "example": "desc",
+          "enum": [
+            "asc",
+            "desc"
+          ],
+          "refType": null
+        },
+        "page": {
+          "minimum": 1,
+          "type": "integer",
+          "description": "页码",
+          "format": "int32",
+          "example": 1,
+          "refType": null
+        },
+        "pageSize": {
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer",
+          "description": "每页数量",
+          "format": "int32",
+          "example": 20,
+          "refType": null
+        }
+      },
+      "description": "技师列表查询请求"
+    },
+    "CommonResultNurseListResponse": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "message": {
+          "type": "string"
+        },
+        "data": {
+          "$ref": "#/components/schemas/NurseListResponse"
+        }
+      }
+    },
+    "NurseListResponse": {
+      "type": "object",
+      "properties": {
+        "total": {
+          "type": "integer",
+          "description": "总数量",
+          "format": "int64",
+          "example": 1523,
+          "refType": null
+        },
+        "page": {
+          "type": "integer",
+          "description": "页码",
+          "format": "int32",
+          "example": 1,
+          "refType": null
+        },
+        "pageSize": {
+          "type": "integer",
+          "description": "每页数量",
+          "format": "int32",
+          "example": 20,
+          "refType": null
+        },
+        "nurses": {
+          "type": "array",
+          "description": "技师列表",
+          "items": {
+            "$ref": "#/components/schemas/NurseListItem"
+          },
+          "refType": "NurseListItem"
+        }
+      },
+      "description": "技师信息列表响应"
+    },
+    "NurseListItem": {
+      "type": "object",
+      "properties": {
+        "nurseId": {
+          "type": "integer",
+          "description": "技师ID",
+          "format": "int64",
+          "example": 123,
+          "refType": null
+        },
+        "nurseName": {
+          "type": "string",
+          "description": "技师姓名",
+          "example": "张三",
+          "refType": null
+        },
+        "phone": {
+          "type": "string",
+          "description": "手机号（脱敏）",
+          "example": "138****5678",
+          "refType": null
+        },
+        "gender": {
+          "type": "string",
+          "description": "性别",
+          "example": "female",
+          "enum": [
+            "male",
+            "female"
+          ],
+          "refType": null
+        },
+        "idCard": {
+          "type": "string",
+          "description": "身份证号（脱敏）",
+          "example": "3301**********1234",
+          "refType": null
+        },
+        "authStatus": {
+          "type": "string",
+          "description": "认证状态",
+          "example": "approved",
+          "enum": [
+            "pending",
+            "approved",
+            "rejected"
+          ],
+          "refType": null
+        },
+        "authStatusName": {
+          "type": "string",
+          "description": "认证状态名称",
+          "example": "已认证",
+          "refType": null
+        },
+        "realNameAuth": {
+          "$ref": "#/components/schemas/RealNameAuthInfo",
+          "refType": "RealNameAuthInfo"
+        },
+        "certificates": {
+          "type": "array",
+          "description": "资质证书列表",
+          "items": {
+            "$ref": "#/components/schemas/CertificateInfo"
+          },
+          "refType": "CertificateInfo"
+        },
+        "categories": {
+          "type": "array",
+          "description": "服务类别列表",
+          "items": {
+            "$ref": "#/components/schemas/CategoryInfo"
+          },
+          "refType": "CategoryInfo"
+        },
+        "affiliation": {
+          "$ref": "#/components/schemas/AffiliationInfo",
+          "refType": "AffiliationInfo"
+        },
+        "rating": {
+          "type": "number",
+          "description": "评分",
+          "example": 4.8,
+          "refType": null
+        },
+        "orderCount": {
+          "type": "integer",
+          "description": "接单量",
+          "format": "int32",
+          "example": 512,
+          "refType": null
+        },
+        "createTime": {
+          "type": "string",
+          "description": "注册时间",
+          "format": "date-time",
+          "refType": null
+        },
+        "updateTime": {
+          "type": "string",
+          "description": "更新时间",
+          "format": "date-time",
+          "refType": null
+        }
+      },
+      "description": "技师列表项"
+    },
+    "RealNameAuthInfo": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "description": "状态",
+          "example": "approved",
+          "refType": null
+        },
+        "submitTime": {
+          "type": "string",
+          "description": "提交时间",
+          "example": "2025-12-01 10:00:00",
+          "refType": null
+        },
+        "auditTime": {
+          "type": "string",
+          "description": "审核时间",
+          "example": "2025-12-01 15:00:00",
+          "refType": null
+        }
+      },
+      "description": "实名认证信息"
+    },
+    "CertificateInfo": {
+      "type": "object",
+      "properties": {
+        "certType": {
+          "type": "string",
+          "description": "证书类型",
+          "example": "nurse",
+          "refType": null
+        },
+        "certTypeName": {
+          "type": "string",
+          "description": "证书类型名称",
+          "example": "护士证",
+          "refType": null
+        },
+        "certNo": {
+          "type": "string",
+          "description": "证书编号",
+          "example": "N123456789",
+          "refType": null
+        },
+        "certLevel": {
+          "type": "string",
+          "description": "证书等级",
+          "example": "senior",
+          "refType": null
+        },
+        "status": {
+          "type": "string",
+          "description": "状态",
+          "example": "approved",
+          "refType": null
+        },
+        "expiryDate": {
+          "type": "string",
+          "description": "过期日期",
+          "example": "2028-12-31",
+          "refType": null
+        }
+      },
+      "description": "资质证书信息"
+    },
+    "CategoryInfo": {
+      "type": "object",
+      "properties": {
+        "categoryId": {
+          "type": "integer",
+          "description": "类别ID",
+          "format": "int64",
+          "example": 1,
+          "refType": null
+        },
+        "categoryName": {
+          "type": "string",
+          "description": "类别名称",
+          "example": "健康管理",
+          "refType": null
+        },
+        "status": {
+          "type": "string",
+          "description": "状态",
+          "example": "approved",
+          "refType": null
+        }
+      },
+      "description": "服务类别信息"
+    },
+    "AffiliationInfo": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "description": "归属类型",
+          "example": "platform",
+          "enum": [
+            "platform",
+            "merchant",
+            "team"
+          ],
+          "refType": null
+        },
+        "typeName": {
+          "type": "string",
+          "description": "归属类型名称",
+          "example": "平台技师",
+          "refType": null
+        },
+        "affiliationId": {
+          "type": "integer",
+          "description": "归属ID",
+          "format": "int64",
+          "refType": null
+        },
+        "affiliationName": {
+          "type": "string",
+          "description": "归属名称",
+          "example": "null",
+          "refType": null
+        }
+      },
+      "description": "归属信息"
+    }
+  }
+}

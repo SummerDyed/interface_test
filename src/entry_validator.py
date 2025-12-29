@@ -6,6 +6,7 @@
 """
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -78,7 +79,9 @@ class EntryValidator:
     def get_skip_nodes(self, entry: str) -> List[str]:
         """获取需要跳过的节点列表
 
-        根据入口模式返回需要跳过的处理节点。
+        根据入口模式返回需要跳过的处理节点。支持环境变量控制：
+        - SKIP_QUALITY_GATE: 跳过质量门禁
+        - SKIP_CASE_QUALITY: 跳过用例质量门禁
 
         Args:
             entry: 入口模式字符串
@@ -88,22 +91,36 @@ class EntryValidator:
         """
         skip_map = {
             'api_documents': [],  # 无需跳过，执行完整流程
-            'cleaned_data': ['data_cleaner', 'quality_gate'],  # 跳过数据清洗和质量门禁
+            'cleaned_data': ['data_cleaner', 'quality_gate'],
+            # 跳过数据清洗和质量门禁，直接生成测试用例并执行
             'test_cases': [
                 'data_cleaner',
                 'quality_gate',
                 'test_generator',
-                'case_deduplicator'
-            ],  # 跳过数据清洗到用例去重
+                'case_quality_gate'
+            ],  # 跳过数据清洗到测试用例质量门禁
             'test_results': [
                 'data_cleaner',
                 'quality_gate',
                 'test_generator',
-                'case_deduplicator',
+                'case_quality_gate',
                 'test_executor'
             ],  # 跳过所有处理节点，仅生成报告
         }
-        return skip_map.get(entry, [])
+
+        result = skip_map.get(entry, []).copy()
+
+        # 环境变量控制：跳过质量门禁
+        if os.environ.get('SKIP_QUALITY_GATE'):
+            if 'quality_gate' not in result:
+                result.append('quality_gate')
+
+        # 环境变量控制：跳过用例质量门禁
+        if os.environ.get('SKIP_CASE_QUALITY'):
+            if 'case_quality_gate' not in result:
+                result.append('case_quality_gate')
+
+        return result
 
     def get_valid_entries(self) -> List[str]:
         """获取有效入口列表
@@ -155,21 +172,25 @@ class EntryValidator:
         if data is None:
             return False, "数据为空"
 
-        if not isinstance(data, dict):
-            return False, "测试用例应该是对象格式"
+        # 支持两种格式：直接数组 或 {"test_cases": [...], "total_count": ...}
+        if isinstance(data, list):
+            cases = data
+        elif isinstance(data, dict):
+            if 'test_cases' in data:
+                cases = data['test_cases']
+            else:
+                return False, "缺少 test_cases 字段"
+        else:
+            return False, "测试用例格式无效"
 
-        if 'test_cases' not in data:
-            return False, "缺少 test_cases 字段"
-
-        cases = data['test_cases']
         if not isinstance(cases, list):
             return False, "test_cases 应该是列表格式"
 
         if len(cases) == 0:
             return False, "测试用例为空"
 
-        # 检查必填字段
-        required_fields = ['case_id', 'title', 'test_steps']
+        # 检查必填字段（新格式：case_id, title, request, expected）
+        required_fields = ['case_id', 'title', 'request', 'expected']
         for case in cases:
             if not isinstance(case, dict):
                 return False, "用例应该是对象格式"

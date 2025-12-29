@@ -23,28 +23,17 @@ class DataCleaner:
         output_dir: 输出目录路径
     """
 
-    # 系统提示词模板
-    SYSTEM_PROMPT = """你是一个数据清洗专家，请将API文档转换为JSON数组格式。
-
-每条记录包含字段：
-- doc_id: 文档批次ID
-- filename: 原始文件名
-- file_type: 文件类型
-- document_format: 文档格式
-- endpoint_path: 端点路径
-- http_method: HTTP方法
-- endpoint_summary: 简要描述
-- request_parameters: 请求参数列表（数组格式）
-- response_status_codes: 响应状态码列表（数组格式）
-- tags: 标签列表
-- category: 分类
+    # 系统提示词模板（已压缩）
+    SYSTEM_PROMPT = """将API文档转换为JSON数组，每条记录包含：
+- doc_id, filename, file_type, document_format
+- endpoint_path, http_method, endpoint_summary
+- request_parameters (数组), response_status_codes (数组)
+- tags, category
 
 要求：
-1. 提取所有端点，每个端点一个JSON对象
-2. 输出纯JSON数组，不要用```json包裹
-3. HTTP方法用大写
-4. request_parameters必须是数组
-"""
+- HTTP方法大写
+- request_parameters是数组
+- 直接输出JSON数组，不要```json包裹"""
 
     def __init__(
         self,
@@ -65,6 +54,9 @@ class DataCleaner:
         self.llm_client = llm_client
         self.documents_dir = Path(documents_dir)
         self.output_dir = Path(output_dir)
+        # 从配置读取清洗提示词，fallback 到默认提示词
+        prompts_config = config.get('prompts', {})
+        self.system_prompt = prompts_config.get('clean_prompt', self.SYSTEM_PROMPT)
 
     def run(self) -> List[Dict[str, Any]]:
         """执行数据清洗
@@ -102,24 +94,97 @@ class DataCleaner:
             for error in errors:
                 print(f"  - {error}")
 
-        # 生成输出文件名（使用第一个文档的文件名）
+        # 生成输出文件（每个接口单独一个文件）
         if all_interfaces:
-            source_name = all_interfaces[0].get('filename', '')
-            if source_name:
-                output_file = self.output_dir / f"cleaned_{Path(source_name).stem}.json"
-            else:
-                timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-                output_file = self.output_dir / f"cleaned_{timestamp}.json"
+            output_files = []
+            for interface in all_interfaces:
+                # 优先级: endpoint_summary > test_hints.summary > filename
+                endpoint_summary = interface.get('endpoint_summary', '')
+                if not endpoint_summary and 'test_hints' in interface:
+                    endpoint_summary = interface.get('test_hints', {}).get('summary', '')
+                if not endpoint_summary:
+                    # 从文件名提取描述作为备选
+                    filename = interface.get('filename', '')
+                    endpoint_summary = Path(filename).stem.replace('_OpenAPI', '')
 
-            with open(output_file, 'w', encoding='utf-8') as f:
-                json.dump(all_interfaces, f, ensure_ascii=False, indent=2)
+                # 清理文件名：移除特殊字符，只保留中文、英文、数字
+                import re
+                summary_name = re.sub(r'[^\w\u4e00-\u9fff]', '', endpoint_summary)
+                summary_name = summary_name.replace(' ', '') if summary_name else 'unknown'
+
+                # 生成文件名: cleaned_{summary}.json
+                # 使用原始文件名，不做额外简化
+                output_filename = f"cleaned_{summary_name}.json"
+                output_file = self.output_dir / output_filename
+
+                with open(output_file, 'w', encoding='utf-8') as f:
+                    json.dump([interface], f, ensure_ascii=False, indent=2)
+
+                print(f"  -> 保存: {output_file}")
+                output_files.append(output_file)
+
             print(f"\n数据清洗完成")
-            print(f"输出文件: {output_file}")
-            print(f"共提取 {len(all_interfaces)} 个接口")
-        else:
-            print("\n没有提取到任何接口数据")
+            print(f"共 {len(output_files)} 个接口")
+            return all_interfaces
 
         return all_interfaces
+
+    def run_file(self, file_path: str) -> List[Dict[str, Any]]:
+        """处理单个文件
+
+        Args:
+            file_path: 文件路径
+
+        Returns:
+            清洗后的接口数据列表
+        """
+        print(f"处理文件: {file_path}")
+        path = Path(file_path)
+        if not path.exists():
+            print(f"错误: 文件不存在 {file_path}")
+            return []
+
+        # 确保输出目录存在
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            interfaces = self._process_document(path)
+            if interfaces:
+                # 为每个接口单独生成文件
+                output_files = []
+                for interface in interfaces:
+                    # 优先级: endpoint_summary > test_hints.summary > filename
+                    endpoint_summary = interface.get('endpoint_summary', '')
+                    if not endpoint_summary and 'test_hints' in interface:
+                        endpoint_summary = interface.get('test_hints', {}).get('summary', '')
+                    if not endpoint_summary:
+                        # 从文件名提取描述作为备选
+                        filename = interface.get('filename', '')
+                        endpoint_summary = Path(filename).stem.replace('_OpenAPI', '')
+
+                    # 清理文件名：移除特殊字符，只保留中文、英文、数字
+                    import re
+                    summary_name = re.sub(r'[^\w\u4e00-\u9fff]', '', endpoint_summary)
+                    summary_name = summary_name.replace(' ', '') if summary_name else 'unknown'
+
+                    # 生成文件名: cleaned_{summary}.json
+                    # 使用原始文件名，不做额外简化
+                    output_filename = f"cleaned_{summary_name}.json"
+                    output_file = self.output_dir / output_filename
+
+                    with open(output_file, 'w', encoding='utf-8') as f:
+                        json.dump([interface], f, ensure_ascii=False, indent=2)
+
+                    print(f"  -> 保存: {output_file}")
+                    output_files.append(output_file)
+
+                print(f"清洗完成: 共 {len(interfaces)} 个接口")
+            return interfaces
+        except Exception as e:
+            print(f"处理失败: {e}")
+            import traceback
+            traceback.print_exc()
+            return []
 
     def _get_document_files(self) -> List[Path]:
         """获取文档目录下所有支持的文件
@@ -149,6 +214,8 @@ class DataCleaner:
         Returns:
             提取的接口数据列表
         """
+        import requests as req
+
         # 读取文档内容
         with open(file_path, 'r', encoding='utf-8') as f:
             content = f.read()
@@ -161,7 +228,7 @@ class DataCleaner:
         if file_type in ['.yaml', '.yml']:
             document_format = 'openapi'
         elif file_type == '.json':
-            document_format = 'postman'  # 假设 JSON 为 Postman 格式
+            document_format = 'postman'
         elif file_type == '.md':
             document_format = 'markdown'
         else:
@@ -170,13 +237,34 @@ class DataCleaner:
         # 构建提示词
         user_prompt = f"请分析以下{file_path.name}文件并转换为标准JSON格式：\n\n{content}"
 
-        # 调用 LLM (使用 chat 方法直接获取 JSON)
-        messages = [
-            {"role": "system", "content": self.SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt}
-        ]
-        response = self.llm_client.chat(messages, temperature=0.3)
-        json_content = self.llm_client._extract_json(response)
+        # 直接使用 requests 调用 API
+        api_key = self.config.get('llm.api_key')
+        model = self.config.get('llm.model', 'abab6.5-chat')
+
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}"
+        }
+
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": self.system_prompt},
+                {"role": "user", "content": user_prompt}
+            ],
+            "temperature": 0.3,
+            "max_tokens": 4096
+        }
+
+        response = req.post(
+            "https://api.minimax.chat/v1/chat/completions",
+            headers=headers,
+            json=payload,
+            timeout=120
+        )
+        response.raise_for_status()
+        response_text = response.json()["choices"][0]["message"]["content"]
+        json_content = self.llm_client._extract_json(response_text)
 
         # 解析 JSON
         try:

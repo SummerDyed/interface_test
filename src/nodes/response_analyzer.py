@@ -20,30 +20,16 @@ class ResponseAnalyzer:
         system_prompt: 系统提示词
     """
 
-    SYSTEM_PROMPT = """你是一个测试结果分析专家，请根据以下测试执行结果，判断测试是否通过。
+    # 系统提示词模板（已压缩）
+    SYSTEM_PROMPT = """根据测试结果判断是否通过，返回JSON：{"passed": true, "reason": "说明", "actual_result": "摘要"}
 
-测试用例信息：
-- 用例ID：{case_id}
-- 预期结果：{expected_result}
-- 预期状态码：{expected_status_code}
+智能判断规则：
+1. 2xx 状态码表示成功（即使返回空内容或空数组也是正常的业务响应）
+2. 4xx 可能是参数错误，但某些接口可能返回 200 + 业务错误码，这是容错设计
+3. 检查响应中的 code 字段：0 表示成功，非 0 表示业务失败
+4. 响应时间<5s为正常
 
-实际执行结果：
-- 实际状态码：{actual_status_code}
-- 实际响应：{actual_response}
-- 执行时长：{duration}ms
-
-请判断测试是否通过：
-1. 状态码是否匹配（2xx 通常表示成功）
-2. 响应体是否包含预期内容或符合预期格式
-3. 响应时间是否在合理范围内（< 5s）
-
-请返回JSON格式：
-{{
-  "passed": true/false,
-  "reason": "通过/失败的原因说明",
-  "actual_result": "实际响应摘要"
-}}
-"""
+只返回JSON，不要其他文字。"""
 
     def __init__(self, config: Dict[str, Any], llm_client: LLMClient) -> None:
         """初始化 LLM 响应分析器
@@ -54,6 +40,9 @@ class ResponseAnalyzer:
         """
         self.config = config
         self.llm_client = llm_client
+        # 加载提示词配置
+        prompts_config = config.get('prompts', {})
+        self.system_prompt = prompts_config.get('analyze_prompt', self.SYSTEM_PROMPT)
 
     def analyze(
         self, case_info: Dict[str, Any], execution_result: Dict[str, Any]
@@ -100,9 +89,10 @@ class ResponseAnalyzer:
         # 调用 LLM 分析
         try:
             result = self.llm_client.structured_output(
-                self.SYSTEM_PROMPT,
+                self.system_prompt,
                 user_prompt,
-                "包含通过/失败判断和原因的JSON"
+                "包含通过/失败判断和原因的JSON",
+                limit_type='response_analyze'
             )
             return self._validate_result(result)
         except Exception as e:
@@ -181,7 +171,11 @@ class ResponseAnalyzer:
     ) -> Dict[str, Any]:
         """简单分析（LLM 失败时的回退）
 
-        基于状态码和执行时间进行简单判断。
+        智能判断规则：
+        - 2xx 状态码：成功
+        - 3xx：重定向，需要检查
+        - 4xx/5xx：错误
+        - 特殊情况：某些参数错误可能仍返回 200（业务容错），需要结合响应内容判断
 
         Args:
             actual_status: 实际状态码
@@ -197,14 +191,16 @@ class ResponseAnalyzer:
             reason = "无法获取状态码"
         elif actual_status < 500:
             if actual_status >= 200 and actual_status < 300:
+                # 2xx 都认为通过（即使返回空内容也是正常的业务响应）
                 passed = True
-                reason = "状态码正常（2xx）"
+                reason = "状态码正常（2xx），响应成功"
             elif actual_status >= 300 and actual_status < 400:
                 passed = False
                 reason = f"重定向响应（{actual_status}），需要进一步检查"
             else:
-                passed = True
-                reason = f"状态码 {actual_status}，业务判断为通过"
+                # 4xx 错误，但如果响应中包含有效业务数据也算通过
+                passed = False
+                reason = f"客户端错误（{actual_status}），参数可能不合法"
         else:
             passed = False
             reason = f"服务器错误（{actual_status}）"

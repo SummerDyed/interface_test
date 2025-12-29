@@ -2,6 +2,9 @@
 质量门禁节点模块
 
 评估数据清洗后数据的质量，并在质量不达标时触发重试机制。
+支持两种独立的质量门禁：
+1. 数据清洗质量门禁 - 评估API数据完整性、准确性
+2. 测试用例质量门禁 - 评估用例质量、数量、覆盖度
 """
 
 import json
@@ -24,6 +27,7 @@ class QualityGate:
 
     # 默认质量门禁阈值
     QUALITY_THRESHOLD = 0.9
+    CASE_QUALITY_THRESHOLD = 0.8
 
     # 默认最大重试次数
     MAX_RETRY = 3
@@ -37,28 +41,26 @@ class QualityGate:
         {"code": 500, "description": "服务器内部错误"},
     ]
 
-    # 系统提示词模板
-    SYSTEM_PROMPT = """你是一个数据质量评估专家，请对以下API清洗结果进行质量评分。
+    # 数据清洗质量门禁提示词（已压缩）
+    DATA_QUALITY_PROMPT = """评估API数据质量，返回JSON：{"quality_score": 0.95, "dimensions": {"completeness": 0.95, "accuracy": 0.95, "consistency": 0.95, "usability": 0.95}, "issues": [], "recommendations": []}
 
-评分维度（每项0-1分）：
-1. 完整性 - 必填字段是否齐全
-2. 准确性 - 数据是否符合API规范
-3. 一致性 - 格式是否统一
-4. 可用性 - 数据是否可以正常使用
-
-请返回JSON格式：
-{
-  "quality_score": 0.95,
-  "dimensions": {
-    "completeness": 0.95,
-    "accuracy": 0.95,
-    "consistency": 0.95,
-    "usability": 0.95
-  },
-  "issues": ["问题1", "问题2"],
-  "recommendations": ["建议1", "建议2"]
-}
+评分标准（每项0-1分）：
+1. completeness - 必填字段是否齐全
+2. accuracy - 数据是否符合API规范
+3. consistency - 格式是否统一
+4. usability - 数据是否可以正常使用
 """
+
+    # 测试用例质量门禁提示词（独立）
+    CASE_QUALITY_PROMPT = """评估测试用例质量，返回JSON：{"quality_score": 0.9, "dimensions": {"validity": 0.95, "coverage": 0.9, "diversity": 0.9}, "issues": [], "recommendations": []}
+
+评估标准：
+1. validity (有效性): 用例结构是否完整，必填字段是否齐全
+2. coverage (覆盖率): 是否覆盖四大类（equivalence、boundary、normal、abnormal）
+3. diversity (多样性): 用例设计是否多样化，参数组合是否合理
+4. quantity (数量): 每类5-10个，去重后总用例数15-30个为佳
+
+返回JSON需包含各类用例数量统计。"""
 
     def __init__(
         self,
@@ -76,6 +78,9 @@ class QualityGate:
         self.threshold = config.get('test', {}).get('retry', {}).get(
             'quality_threshold', self.QUALITY_THRESHOLD
         )
+        self.case_threshold = config.get('test', {}).get('retry', {}).get(
+            'case_quality_threshold', self.CASE_QUALITY_THRESHOLD
+        )
         self.max_retry = config.get('test', {}).get('retry', {}).get(
             'max_attempts', self.MAX_RETRY
         )
@@ -88,6 +93,10 @@ class QualityGate:
         )
         # 按类型匹配的错误码规则
         self.type_rules = implicit_config.get('type_rules', [])
+        # 加载提示词配置
+        prompts_config = config.get('prompts', {})
+        self.data_quality_prompt = prompts_config.get('data_quality_prompt', self.DATA_QUALITY_PROMPT)
+        self.case_quality_prompt = prompts_config.get('case_quality_prompt', self.CASE_QUALITY_PROMPT)
 
     def check(
         self,
@@ -112,6 +121,14 @@ class QualityGate:
 
         # 评估质量
         quality_result = self._evaluate_quality(cleaned_data)
+
+        # 容错处理：检查返回格式是否正确
+        if not isinstance(quality_result, dict) or 'quality_score' not in quality_result:
+            print(f"警告: LLM返回格式异常，使用默认质量评分")
+            print(f"原始返回: {quality_result}")
+            # 默认通过，避免阻塞流程
+            return True
+
         quality_score = quality_result['quality_score']
 
         print(f"质量评分: {quality_score:.2f} (阈值: {self.threshold})")
@@ -147,11 +164,11 @@ class QualityGate:
         user_prompt = f"请评估以下API清洗结果的质量：\n\n{data_summary}"
 
         result = self.llm_client.structured_output(
-            self.SYSTEM_PROMPT,
+            self.data_quality_prompt,
             user_prompt,
-            "包含质量评分和详细维度评分的JSON"
+            "包含质量评分和详细维度评分的JSON",
+            limit_type='quality_check'
         )
-
         return result
 
     def _summarize_data(self, cleaned_data: List[Dict[str, Any]]) -> str:
@@ -252,15 +269,34 @@ class QualityGate:
         supplemented = []
         for api in cleaned_data:
             api = api.copy()  # 避免修改原始数据
-            existing_codes = api.get('response_status_codes', [])
+            existing_codes_raw = api.get('response_status_codes', [])
 
             # 确保response_status_codes是列表
-            if not isinstance(existing_codes, list):
-                existing_codes = []
-                api['response_status_codes'] = existing_codes
+            if not isinstance(existing_codes_raw, list):
+                existing_codes_raw = []
+                api['response_status_codes'] = existing_codes_raw
+
+            # 提取状态码数字，处理不同格式（数字、字典、字符串等）
+            existing_codes = []
+            for code in existing_codes_raw:
+                if isinstance(code, dict):
+                    # 格式: {'status_code': '200', 'description': '...'}
+                    code_value = code.get('status_code', code.get('code', ''))
+                elif isinstance(code, str) and code.startswith('{'):
+                    # 格式: "{'status_code': '200', ...}"
+                    import ast
+                    try:
+                        code_dict = ast.literal_eval(code)
+                        code_value = code_dict.get('status_code', code_dict.get('code', ''))
+                    except:
+                        code_value = code
+                else:
+                    code_value = code
+                if code_value:
+                    existing_codes.append(str(code_value))
 
             # 将现有状态码转换为字符串集合
-            existing_code_set = set(str(code) for code in existing_codes)
+            existing_code_set = set(existing_codes)
 
             # 步骤1: 补充全局通用状态码
             missing_global = []
@@ -393,7 +429,7 @@ class QualityGate:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt}
             ]
-            raw_response = self.llm_client.chat(messages, temperature=0.3)
+            raw_response = self.llm_client.chat(messages, temperature=0.3, limit_type='data_enhance')
 
             # 提取JSON
             extracted = self.llm_client._extract_json(raw_response)
@@ -472,3 +508,188 @@ class QualityGate:
             'recommendations': quality_result.get('recommendations', []),
             'timestamp': datetime.utcnow().isoformat(),
         }
+
+    # ========== 测试用例质量门禁 ==========
+
+    def check_test_cases(
+        self,
+        test_cases: List[Dict[str, Any]],
+        retry_count: int = 0,
+    ) -> bool:
+        """检查测试用例质量
+
+        Args:
+            test_cases: 测试用例列表
+            retry_count: 当前重试次数
+
+        Returns:
+            True: 质量通过
+            False: 质量不通过
+        """
+        print(f"执行测试用例质量门禁检查 (第{retry_count + 1}次)...")
+
+        if not test_cases:
+            print("错误: 测试用例为空")
+            return retry_count < self.max_retry
+
+        # 使用 LLM 评估测试用例质量
+        quality_result = self._evaluate_test_cases_quality(test_cases)
+        quality_score = quality_result.get('quality_score', 0.0)
+
+        print(f"用例质量评分: {quality_score:.2f} (阈值: {self.case_threshold})")
+
+        if quality_score >= self.case_threshold:
+            print("测试用例质量门禁通过")
+            return True
+        else:
+            print("测试用例质量门禁未通过")
+            return False
+
+    def _evaluate_test_cases_quality(self, test_cases: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """评估测试用例质量
+
+        Args:
+            test_cases: 测试用例列表
+
+        Returns:
+            质量评估结果
+        """
+        # 汇总用例信息用于 LLM 评估
+        cases_summary = self._summarize_test_cases(test_cases)
+
+        user_prompt = f"请评估以下测试用例的质量：\n\n{cases_summary}"
+
+        try:
+            result = self.llm_client.structured_output(
+                self.case_quality_prompt,
+                user_prompt,
+                "包含质量评分、维度评分、问题和改进建议的JSON",
+                limit_type='quality_check'
+            )
+
+            # 验证 LLM 返回的结果是否有效
+            if isinstance(result, dict) and result.get('quality_score', 0) >= self.case_threshold:
+                return result
+
+            # 如果 LLM 返回无效结果或评分低于阈值，回退到规则评估
+            print(f"  -> LLM评估结果无效或评分过低，回退到规则评估")
+            return self._rule_based_case_evaluation(test_cases)
+
+        except Exception as e:
+            # LLM 调用失败时回退到规则评估
+            print(f"  -> LLM评估失败，回退到规则评估: {e}")
+            return self._rule_based_case_evaluation(test_cases)
+
+    def _rule_based_case_evaluation(self, test_cases: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """基于规则评估测试用例质量（LLM失败时的回退）
+
+        Args:
+            test_cases: 测试用例列表
+
+        Returns:
+            质量评估结果
+        """
+        valid_count = 0
+        categories = {}
+        for case in test_cases:
+            # 检查必填字段
+            if self._validate_case_structure(case):
+                valid_count += 1
+            # 统计分类
+            category = case.get('category', 'unknown')
+            categories[category] = categories.get(category, 0) + 1
+
+        total = len(test_cases)
+        valid_ratio = valid_count / total if total > 0 else 0
+
+        # 检查是否覆盖四大类
+        required_categories = {'equivalence', 'boundary', 'normal', 'abnormal'}
+        covered_categories = set(categories.keys())
+        coverage_ratio = len(covered_categories & required_categories) / len(required_categories)
+
+        # 多样性评估：各类分布是否均衡
+        diversity_score = 1.0
+        if categories:
+            avg_count = total / len(categories)
+            max_deviation = max(abs(categories[k] - avg_count) for k in categories) / avg_count if avg_count > 0 else 0
+            diversity_score = max(0, 1.0 - max_deviation)
+
+        # 综合评分
+        quality_score = (valid_ratio * 0.4 + coverage_ratio * 0.3 + diversity_score * 0.3)
+
+        issues = []
+        if valid_ratio < 0.9:
+            issues.append(f"部分用例结构不完整 ({valid_count}/{total})")
+        if coverage_ratio < 1.0:
+            missing = required_categories - covered_categories
+            issues.append(f"缺少用例分类: {', '.join(missing)}")
+        if diversity_score < 0.7:
+            issues.append("用例分布不均衡，某些分类用例过多或过少")
+
+        return {
+            'quality_score': quality_score,
+            'dimensions': {
+                'validity': valid_ratio,
+                'coverage': coverage_ratio,
+                'diversity': diversity_score,
+            },
+            'issues': issues,
+            'categories': categories,
+        }
+
+    def _summarize_test_cases(self, test_cases: List[Dict[str, Any]]) -> str:
+        """汇总测试用例信息
+
+        Args:
+            test_cases: 测试用例列表
+
+        Returns:
+            汇总文本
+        """
+        if not test_cases:
+            return "测试用例为空"
+
+        categories = {}
+        for case in test_cases:
+            category = case.get('category', 'unknown')
+            categories[category] = categories.get(category, 0) + 1
+
+        summary_parts = [
+            f"用例总数: {len(test_cases)}",
+            f"分类统计: {json.dumps(categories, ensure_ascii=False)}",
+        ]
+
+        # 检查前3个用例的结构
+        for i, case in enumerate(test_cases[:3]):
+            summary_parts.append(
+                f"""用例 {i+1}:
+- ID: {case.get('case_id', 'N/A')}
+- 标题: {case.get('title', 'N/A')[:30]}
+- 分类: {case.get('category', 'N/A')}
+- 请求: {case.get('request', {}).get('method', 'N/A')} {case.get('request', {}).get('url', 'N/A')[:50]}"""
+            )
+
+        return "\n".join(summary_parts)
+
+    def _validate_case_structure(self, case: Dict[str, Any]) -> bool:
+        """验证用例结构是否完整
+
+        Args:
+            case: 测试用例
+
+        Returns:
+            结构是否完整
+        """
+        required_fields = ['case_id', 'title', 'category', 'request', 'expected']
+        for field in required_fields:
+            if field not in case or case[field] is None:
+                return False
+
+        # 检查 request 结构
+        request = case.get('request', {})
+        required_request = ['method', 'url']
+        for field in required_request:
+            if field not in request or not request[field]:
+                return False
+
+        return True

@@ -16,7 +16,6 @@ class Node(Enum):
         DATA_CLEANER: 数据清洗节点
         QUALITY_GATE_1: 质量门禁（清洗结果）
         TEST_GENERATOR: 测试用例生成节点
-        CASE_DEDUPLICATOR: 用例去重节点
         QUALITY_GATE_2: 质量门禁（测试用例）
         TEST_EXECUTOR: 测试执行节点
         REPORT_GENERATOR: 报告生成节点
@@ -24,10 +23,9 @@ class Node(Enum):
     DATA_CLEANER = 1
     QUALITY_GATE_1 = 2
     TEST_GENERATOR = 3
-    CASE_DEDUPLICATOR = 4
-    QUALITY_GATE_2 = 5
-    TEST_EXECUTOR = 6
-    REPORT_GENERATOR = 7
+    QUALITY_GATE_2 = 4
+    TEST_EXECUTOR = 5
+    REPORT_GENERATOR = 6
 
 
 # 节点名称映射（用于日志显示）
@@ -35,8 +33,7 @@ NODE_NAMES = {
     Node.DATA_CLEANER: "data_cleaner",
     Node.QUALITY_GATE_1: "quality_gate",
     Node.TEST_GENERATOR: "test_generator",
-    Node.CASE_DEDUPLICATOR: "case_deduplicator",
-    Node.QUALITY_GATE_2: "quality_gate",
+    Node.QUALITY_GATE_2: "case_quality_gate",
     Node.TEST_EXECUTOR: "test_executor",
     Node.REPORT_GENERATOR: "report_generator",
 }
@@ -46,8 +43,7 @@ NODE_DEPENDENCIES = {
     Node.DATA_CLEANER: [],
     Node.QUALITY_GATE_1: [Node.DATA_CLEANER],
     Node.TEST_GENERATOR: [Node.QUALITY_GATE_1],
-    Node.CASE_DEDUPLICATOR: [Node.TEST_GENERATOR],
-    Node.QUALITY_GATE_2: [Node.CASE_DEDUPLICATOR],
+    Node.QUALITY_GATE_2: [Node.TEST_GENERATOR],
     Node.TEST_EXECUTOR: [Node.QUALITY_GATE_2],
     Node.REPORT_GENERATOR: [Node.TEST_EXECUTOR],
 }
@@ -60,13 +56,13 @@ ENTRY_SKIP_MAP = {
         Node.DATA_CLEANER,
         Node.QUALITY_GATE_1,
         Node.TEST_GENERATOR,
-        Node.CASE_DEDUPLICATOR,
+        Node.QUALITY_GATE_2,
     ],
     'test_results': [
         Node.DATA_CLEANER,
         Node.QUALITY_GATE_1,
         Node.TEST_GENERATOR,
-        Node.CASE_DEDUPLICATOR,
+        Node.QUALITY_GATE_2,
         Node.TEST_EXECUTOR,
     ],
 }
@@ -79,13 +75,13 @@ ENTRY_SKIP_MAP_STR = {
         'data_cleaner',
         'quality_gate',
         'test_generator',
-        'case_deduplicator',
+        'case_quality_gate',
     ],
     'test_results': [
         'data_cleaner',
         'quality_gate',
         'test_generator',
-        'case_deduplicator',
+        'case_quality_gate',
         'test_executor',
     ],
 }

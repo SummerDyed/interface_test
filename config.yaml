@@ -1,11 +1,24 @@
 llm:
   provider: minimax
   model: abab6.5-chat
-  api_key: eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJHcm91cE5hbWUiOiLoib7moZDpm6giLCJVc2VyTmFtZSI6IuiJvuahkOmbqCIsIkFjY291bnQiOiIiLCJTdWJqZWN0SUQiOiIxOTg1Mjk2MzE2MDgyNjkyOTI3IiwiUGhvbmUiOiIxNzY0MDQ2MDc4MyIsIkdyb3VwSUQiOiIxOTg1Mjk2MzE2MDc0MzA0MzE5IiwiUGFnZU5hbWUiOiIiLCJNYWlsIjoiMTc2NDA0NjA3ODNAMTYzLmNvbSIsIkNyZWF0ZVRpbWUiOiIyMDI1LTEyLTEyIDE5OjE5OjQ2IiwiVG9rZW5UeXBlIjoxLCJpc3MiOiJtaW5pbWF4In0.C_UeOMKwJkqnmxhTAs73CReMbnwOP83Ww0B737vSsyZ6xlQzOWcSXK0W0W7K2JO64f49SYX7yMXbACDJP4wH5XSNEXydDBZA9mmU_M9Tsgl0OLKxS85D1i02cR9o2QumangJTWxOI7cKhuZkhmPshBQK5pq6Li1OcbHwRJoiw24qahGna_lyYHIENqVe3okNMEK08y5qM86OQmxtlBxeLhRSDkgg0Er7t0AutKR3gJx5haDp76bPOK1nqVIqXmEvkiLkPScEuJgosX2Kofqm_PghU306hqdhx2h0e_Rdtuj91R6sJATpZMES6AwVY9a4qN2Nb_8eVf6pmTp0UscZng
+  api_key: sk-api-t6lQ-SFTmkc1T1dRJGGnGjiptqGq1jL0DsoQTC1ZuysfXPye7C2foRrlt1-ogy__lX82IHOgtZGqoLD9_ZE9R5ubh1IXBuBJL5MUoCrITtxngrsjFDra94c
+  base_url: https://api.minimax.chat/v1/chat/completions  # MiniMax API 地址
+
+  # 响应限制规则
+  limits:
+    max_output_tokens: 8192  # 建议限制输出在8k tokens以内（软限制）
+    soft_limit: true          # True=软限制(提示词引导，不截断)，False=硬限制(API截断)
+    no_cache: true            # 禁用缓存，每次请求强制重新生成
 auth:
   default_token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjksInJuU3RyIjoiRXdwQlhYUGQxREJtV0F0cExwSEwzcHVjTUp4cTJXMGkifQ.91gNBXM5oXYYDcJzgZLibnn2rBTEQbDs2W_ZZeQMh5Y
   token_header: Authorization
   token_prefix: 'Bearer '
+
+# 测试服务器配置
+test_server:
+  url: http://120.79.173.8:8201  # 目标测试服务器地址
+  base_path: /maiban-nurse  # URL路径前缀
+
 test:
   retry:
     max_attempts: 3
@@ -106,6 +119,58 @@ test:
             description: 订单无法取消
           - code: 1201
             description: 订单不存在
+
+# 提示词配置（可自定义，覆盖默认提示词）
+prompts:
+  # 数据清洗提示词
+  clean_prompt: |
+    将API文档转换为JSON数组，每条记录包含：
+    - doc_id, filename, file_type, document_format
+    - endpoint_path, http_method, endpoint_summary
+    - request_parameters (数组), response_status_codes (数组)
+    - tags, category
+    要求：HTTP方法大写，request_parameters是数组，直接输出JSON数组
+
+  # 测试用例生成提示词
+  test_prompt: |
+    根据提供的API信息，生成完整的测试用例JSON数组。
+
+    ## 要求
+    - 为每类场景生成具体可执行的测试用例
+    - 参数值必须是具体的、有效的值（不是变量名）
+    - 用例设计要多样化，覆盖不同组合和边界情况
+    - 有效要与无效对应
+    
+    ## 返回格式
+    返回纯JSON数组，不要其他文字：
+    [{"case_id": "TC001", "title": "...", "category": "equivalence",
+      "request": {"method": "GET", "url": "...", "params": {...}},
+      "expected": {"status_code": 200, "response": {"code": 0, "data": {...}}}}]
+
+  # 质量门禁评估提示词
+  quality_prompt: |
+    评估API数据质量，返回JSON：{"quality_score": 0.95, "dimensions": {...}, "issues": [], "recommendations": []}
+    评分标准（每项0-1分）：completeness, accuracy, consistency, usability
+
+  # 响应分析提示词
+  analyze_prompt: |
+    根据测试结果判断是否通过，返回JSON：{"passed": true, "reason": "说明", "actual_result": "摘要"}
+    判断标准：状态码匹配(2xx成功)、响应内容符合预期、响应时间<5s
+
+  # 数据清洗质量门禁提示词
+  data_quality_prompt: |
+    评估API数据质量，返回JSON：{"quality_score": 0.95, "dimensions": {"completeness": 0.95, "accuracy": 0.95, "consistency": 0.95, "usability": 0.95}, "issues": [], "recommendations": []}
+    评分标准（每项0-1分）：completeness(必填字段齐全), accuracy(符合API规范), consistency(格式统一), usability(可用)
+
+  # 测试用例质量门禁提示词
+  case_quality_prompt: |
+    评估测试用例质量，返回JSON：{"quality_score": 0.9, "dimensions": {"validity": 0.95, "coverage": 0.9, "diversity": 0.9}, "issues": [], "recommendations": []}
+    评估标准：
+    1. validity (有效性): 用例结构是否完整，必填字段是否齐全
+    2. coverage (覆盖率): 是否覆盖四大类（equivalence、boundary、normal、abnormal）
+    3. diversity (多样性): 用例设计是否多样化，参数组合是否合理
+    数量要求：每类5-10个，去重后总用例数15-30个为佳
+
 entry:
   default: api_documents
   allowed:
