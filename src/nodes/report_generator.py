@@ -9,7 +9,7 @@ import shutil
 import subprocess
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from src.nodes.allure_converter import AllureConverter
 
@@ -23,22 +23,26 @@ class ReportGenerator:
         results_dir: 测试结果目录
         reports_dir: 报告输出目录
         converter: Allure XML 转换器
+        default_token: 默认认证 token
     """
 
     def __init__(
         self,
         results_dir: str = "test_results",
-        reports_dir: str = "test_reports"
+        reports_dir: str = "test_reports",
+        default_token: str = None
     ) -> None:
         """初始化报告生成器
 
         Args:
             results_dir: 测试结果目录
             reports_dir: 报告输出目录
+            default_token: 默认认证 token（从配置文件读取）
         """
         self.results_dir = Path(results_dir)
         self.reports_dir = Path(reports_dir)
         self.converter = AllureConverter()
+        self.default_token = default_token
 
     def run(self, test_results: Dict[str, Any] = None) -> None:
         """生成测试报告
@@ -51,28 +55,66 @@ class ReportGenerator:
         # 确保结果目录存在
         self.results_dir.mkdir(parents=True, exist_ok=True)
 
+        # 生成时间戳（用于文件夹命名）
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        report_output_dir = self.reports_dir / f"report_{timestamp}"
+
         # 获取所有结果文件
         result_files = list(self.results_dir.glob("results_*.json"))
 
-        if result_files:
-            print(f"发现 {len(result_files)} 个独立结果文件")
-            # 为每个结果文件生成独立报告
+        if result_files and len(result_files) > 1:
+            # 多个结果文件：收集所有数据到单个报告
+            print(f"发现 {len(result_files)} 个结果文件，生成统一报告")
+            all_results = []
+            total_summary = {'total': 0, 'passed': 0, 'failed': 0}
+
             for result_file in result_files:
-                self._generate_report_for_file(result_file)
+                with open(result_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                results = data.get('results', [])
+                summary = data.get('summary', {})
+
+                all_results.append({
+                    'file_name': result_file.name.replace('results_', '').replace('.json', ''),
+                    'results': results,
+                    'summary': summary
+                })
+
+                total_summary['total'] += summary.get('total', 0)
+                total_summary['passed'] += summary.get('passed', 0)
+                total_summary['failed'] += summary.get('failed', 0)
+
+            # 计算通过率
+            if total_summary['total'] > 0:
+                total_summary['pass_rate'] = round(total_summary['passed'] / total_summary['total'] * 100, 2)
+            else:
+                total_summary['pass_rate'] = 0
+
+            # 生成统一报告
+            self._build_combined_report(all_results, total_summary, report_output_dir, timestamp)
+            print(f"报告已生成: {report_output_dir}")
+
+        elif result_files and len(result_files) == 1:
+            # 单个结果文件
+            self._generate_report_for_file(result_files[0], timestamp)
         else:
             # 如果没有独立结果文件，使用传入的结果数据
             if test_results:
-                self._generate_from_data(test_results)
+                self._generate_from_data(test_results, timestamp)
             else:
                 # 回退到读取 results.json
                 self._generate_simple_report(str(self.results_dir), self.reports_dir / "report_fallback")
 
-    def _generate_report_for_file(self, result_file: Path) -> None:
+    def _generate_report_for_file(self, result_file: Path, timestamp: str = None) -> None:
         """为单个结果文件生成报告
 
         Args:
             result_file: 结果文件路径
+            timestamp: 时间戳
         """
+        if timestamp is None:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
         print(f"  处理结果文件: {result_file.name}")
 
         with open(result_file, 'r', encoding='utf-8') as f:
@@ -81,31 +123,30 @@ class ReportGenerator:
         summary = test_results.get('summary', {})
         results = test_results.get('results', [])
 
-        # 生成时间戳
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-
-        # 从结果文件名提取核心名称：results_技师可预约时间查询.json -> 技师可预约时间查询
+        # 从结果文件名提取核心名称
         report_name = result_file.name.replace('results_', '').replace('.json', '')
 
-        # 报告目录：report_技师可预约时间查询_时间戳
-        report_output_dir = self.reports_dir / f"report_{report_name}_{timestamp}"
+        # 报告目录：report_时间戳
+        report_output_dir = self.reports_dir / f"report_{timestamp}"
 
-        # 生成 HTML 报告，文件名：report_技师可预约时间查询.html
+        # 生成 HTML 报告，文件名：report_接口名.html
         self._build_and_save_report(summary, results, report_output_dir, report_name)
 
         # 更新 latest 链接
-        latest_link = self.reports_dir / f"latest_{report_name}"
-        self._update_single_link(latest_link, report_output_dir)
+        latest_link = self.reports_dir / "latest"
+        self._update_latest_link(latest_link, report_output_dir)
 
-        print(f"    报告已生成: {report_output_dir}")
+        print(f"    报告已生成: {report_output_dir / f'report_{report_name}.html'}")
 
-    def _generate_from_data(self, test_results: Dict[str, Any]) -> None:
+    def _generate_from_data(self, test_results: Dict[str, Any], timestamp: str = None) -> None:
         """从传入数据生成报告
 
         Args:
             test_results: 测试结果数据
+            timestamp: 时间戳
         """
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        if timestamp is None:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
         # 从 test_cases_file 提取名称
         source_file = test_results.get('test_cases_file', '')
@@ -122,15 +163,251 @@ class ReportGenerator:
         else:
             report_name = "report"
 
-        report_output_dir = self.reports_dir / f"report_{report_name}_{timestamp}"
+        report_output_dir = self.reports_dir / f"report_{timestamp}"
 
         summary = test_results.get('summary', {})
         results = test_results.get('results', [])
 
         self._build_and_save_report(summary, results, report_output_dir, report_name)
-        self._update_latest_link(report_output_dir)
+        self._update_latest_link(self.reports_dir / "latest", report_output_dir)
 
         print(f"测试报告已生成: {report_output_dir}")
+
+    def _build_combined_report(
+        self,
+        all_data: List[Dict[str, Any]],
+        total_summary: Dict[str, Any],
+        report_output_dir: Path,
+        timestamp: str
+    ) -> None:
+        """构建合并的测试报告
+
+        Args:
+            all_data: 所有结果数据列表
+            total_summary: 总体摘要
+            report_output_dir: 报告输出目录
+            timestamp: 时间戳
+        """
+        report_output_dir.mkdir(parents=True, exist_ok=True)
+
+        # 生成 index.html 作为总览
+        index_html = self._build_combined_index_html(all_data, total_summary, timestamp)
+        with open(report_output_dir / "index.html", 'w', encoding='utf-8') as f:
+            f.write(index_html)
+
+        # 为每个接口生成独立报告
+        for data in all_data:
+            file_name = data['file_name']
+            results = data['results']
+            summary = data['summary']
+            self._build_and_save_report(summary, results, report_output_dir, file_name)
+
+        # 更新 latest 链接
+        self._update_latest_link(self.reports_dir / "latest", report_output_dir)
+
+    def _build_combined_index_html(
+        self,
+        all_data: List[Dict[str, Any]],
+        total_summary: Dict[str, Any],
+        timestamp: str
+    ) -> str:
+        """构建合并报告的索引页
+
+        Args:
+            all_data: 所有结果数据列表
+            total_summary: 总体摘要
+            timestamp: 时间戳
+
+        Returns:
+            HTML 内容
+        """
+        total = total_summary.get('total', 0)
+        passed = total_summary.get('passed', 0)
+        failed = total_summary.get('failed', 0)
+        pass_rate = total_summary.get('pass_rate', 0)
+
+        # 构建接口列表
+        interfaces_html = ""
+        for data in all_data:
+            file_name = data['file_name']
+            summary = data['summary']
+            int_total = summary.get('total', 0)
+            int_passed = summary.get('passed', 0)
+            int_failed = summary.get('failed', 0)
+            int_pass_rate = summary.get('pass_rate', 0)
+
+            interfaces_html += f"""
+            <div class="interface-card">
+                <div class="interface-name">{file_name}</div>
+                <div class="interface-stats">
+                    <span class="stat-item">总数: {int_total}</span>
+                    <span class="stat-item passed">通过: {int_passed}</span>
+                    <span class="stat-item failed">失败: {int_failed}</span>
+                    <span class="stat-item">通过率: {int_pass_rate}%</span>
+                </div>
+                <a href="report_{file_name}.html" class="report-link">查看详情</a>
+            </div>
+            """
+
+        return f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>测试报告汇总 - {timestamp}</title>
+    <style>
+        :root {{
+            --primary-color: #4a6cf7;
+            --success-color: #10b981;
+            --danger-color: #ef4444;
+            --bg-color: #f8fafc;
+            --card-bg: #ffffff;
+            --text-primary: #1e293b;
+            --text-secondary: #64748b;
+            --border-color: #e2e8f0;
+        }}
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            margin: 0;
+            padding: 20px;
+            background: var(--bg-color);
+            color: var(--text-primary);
+            line-height: 1.6;
+        }}
+        .container {{
+            max-width: 1200px;
+            margin: 0 auto;
+        }}
+        h1 {{
+            color: var(--primary-color);
+            font-size: 28px;
+            margin-bottom: 30px;
+            padding-bottom: 15px;
+            border-bottom: 3px solid var(--primary-color);
+        }}
+        .summary {{
+            background: var(--card-bg);
+            border-radius: 12px;
+            padding: 25px;
+            margin-bottom: 30px;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
+        }}
+        .stats {{
+            display: flex;
+            gap: 20px;
+            flex-wrap: wrap;
+            margin-top: 20px;
+        }}
+        .stat {{
+            flex: 1;
+            min-width: 150px;
+            padding: 20px;
+            background: linear-gradient(135deg, var(--bg-color) 0%, #f1f5f9 100%);
+            border-radius: 10px;
+            text-align: center;
+            border: 1px solid var(--border-color);
+        }}
+        .stat .number {{
+            font-size: 36px;
+            font-weight: bold;
+            color: var(--primary-color);
+        }}
+        .stat.passed .number {{ color: var(--success-color); }}
+        .stat.failed .number {{ color: var(--danger-color); }}
+        .stat .label {{
+            color: var(--text-secondary);
+            font-size: 14px;
+            margin-top: 5px;
+        }}
+        .interfaces {{
+            display: grid;
+            gap: 20px;
+            grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
+        }}
+        .interface-card {{
+            background: var(--card-bg);
+            border-radius: 12px;
+            padding: 20px;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
+        }}
+        .interface-name {{
+            font-size: 18px;
+            font-weight: bold;
+            color: var(--text-primary);
+            margin-bottom: 15px;
+        }}
+        .interface-stats {{
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-bottom: 15px;
+        }}
+        .stat-item {{
+            padding: 4px 10px;
+            border-radius: 6px;
+            font-size: 13px;
+            background: var(--bg-color);
+        }}
+        .stat-item.passed {{ color: var(--success-color); }}
+        .stat-item.failed {{ color: var(--danger-color); }}
+        .report-link {{
+            display: inline-block;
+            padding: 8px 16px;
+            background: var(--primary-color);
+            color: white;
+            text-decoration: none;
+            border-radius: 6px;
+            font-size: 14px;
+        }}
+        .report-link:hover {{
+            background: #3b5bdb;
+        }}
+        .timestamp {{
+            text-align: right;
+            color: var(--text-secondary);
+            font-size: 12px;
+            margin-top: 30px;
+        }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>测试报告汇总 - {timestamp}</h1>
+
+        <div class="summary">
+            <h2>总体汇总</h2>
+            <div class="stats">
+                <div class="stat">
+                    <div class="number">{total}</div>
+                    <div class="label">总数</div>
+                </div>
+                <div class="stat passed">
+                    <div class="number">{passed}</div>
+                    <div class="label">通过</div>
+                </div>
+                <div class="stat failed">
+                    <div class="number">{failed}</div>
+                    <div class="label">失败</div>
+                </div>
+                <div class="stat">
+                    <div class="number">{pass_rate}%</div>
+                    <div class="label">通过率</div>
+                </div>
+            </div>
+        </div>
+
+        <h2>接口详情</h2>
+        <div class="interfaces">
+            {interfaces_html}
+        </div>
+
+        <div class="timestamp">
+            报告生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+        </div>
+    </div>
+</body>
+</html>
+"""
 
     def _build_and_save_report(
         self,
@@ -149,9 +426,9 @@ class ReportGenerator:
         """
         report_output_dir.mkdir(parents=True, exist_ok=True)
 
-        html_content = self._build_html_report(summary, results)
+        html_content = self._build_html_report(summary, results, report_name)
 
-        # HTML 文件名：report_技师可预约时间查询.html
+        # HTML 文件名：report_接口名.html
         html_filename = f"report_{report_name}.html"
         with open(report_output_dir / html_filename, 'w', encoding='utf-8') as f:
             f.write(html_content)
@@ -169,7 +446,7 @@ class ReportGenerator:
             link_path.symlink_to(target_dir)
         except OSError:
             # Windows 不支持 symlink，复制一份
-            latest_dir = self.reports_dir / link_path.name.replace('latest_', 'latest_')
+            latest_dir = self.reports_dir / "latest"
             if latest_dir.exists():
                 shutil.rmtree(latest_dir)
             shutil.copytree(target_dir, latest_dir)
@@ -252,19 +529,43 @@ class ReportGenerator:
         failed = summary.get('failed', 0)
         pass_rate = summary.get('pass_rate', 0)
 
-        # 构建测试详情 HTML
+        # 构建测试详情 HTML 和侧边栏
         details_html = ""
-        for result in results:
-            status_class = "passed" if result.get('passed') else "failed"
-            status_text = "通过" if result.get('passed') else "失败"
+        sidebar_html = ""
+        for idx, result in enumerate(results):
+            # 获取状态码用于判断底色
+            status_code = None
+            step_results = result.get('step_results', [])
+            for step in step_results:
+                exec_result = step.get('execution', {})
+                status_code = exec_result.get('status_code')
+                if status_code:
+                    break
+
+            # 根据通过状态和状态码确定样式类
+            passed = result.get('passed')
+            if passed:
+                status_class = "passed"
+                bg_class = "bg-passed"
+            else:
+                if status_code and status_code >= 500:
+                    status_class = "failed-5xx"
+                    bg_class = "bg-failed-5xx"
+                else:
+                    status_class = "failed"
+                    bg_class = "bg-failed"
+
+            status_text = "通过" if passed else "失败"
             case_id = result.get('case_id', 'N/A')
             title = result.get('title', 'N/A')
             failure_reason = result.get('failure_reason', '')
+            case_anchor = f"case-{idx}"
 
             # 提取请求和响应详情
             step_results = result.get('step_results', [])
             request_details = ""
             response_details = ""
+            token_details = ""
 
             for step in step_results:
                 step_name = step.get('step', '')
@@ -278,35 +579,75 @@ class ReportGenerator:
                     body = exec_result.get('body', '')
                     params = exec_result.get('params', {})
 
-                    # 获取 token（从 config 或 headers）
+                    # 获取 token（优先使用请求头中的，其次使用默认 token）
                     headers = exec_result.get('headers', {})
                     auth_header = headers.get('Authorization', 'N/A')
 
+                    # 如果请求头中没有 token，尝试使用默认 token
+                    if (auth_header == 'N/A' or not auth_header) and self.default_token:
+                        auth_header = f'Bearer {self.default_token}'
+
+                    # 格式化请求参数和请求体
+                    params_display = json.dumps(params, indent=2, ensure_ascii=False) if params else '无'
+                    body_display = json.dumps(body, indent=2, ensure_ascii=False) if isinstance(body, (dict, list)) else (body if body else '无')
+
                     request_details = f"""
                     <div class="request-details">
-                        <h4>请求信息</h4>
+                        <h4>请求</h4>
                         <table class="details-table">
                             <tr><td class="label">URL</td><td class="value">{url}</td></tr>
                             <tr><td class="label">方法</td><td class="value">{method}</td></tr>
                             <tr><td class="label">耗时</td><td class="value">{duration}ms</td></tr>
-                            <tr><td class="label">Token</td><td class="value token">{auth_header[:50]}...{auth_header[-20:] if len(auth_header) > 50 else ''}</td></tr>
                         </table>
-                        <details>
-                            <summary>请求参数</summary>
-                            <pre class="code-block">{json.dumps(params, indent=2, ensure_ascii=False) if params else '无'}</pre>
+                        <details open>
+                            <summary>参数 (params)</summary>
+                            <pre class="code-block">{params_display}</pre>
                         </details>
-                        <details>
-                            <summary>请求体</summary>
-                            <pre class="code-block">{body if body else '无'}</pre>
+                        {f'''
+                        <details open>
+                            <summary>请求体 (body)</summary>
+                            <pre class="code-block">{body_display}</pre>
                         </details>
+                        ''' if body else ''}
                     </div>
                     """
+
+                    # Token 单独显示（始终显示，因为 auth_header 现在总有值）
+                    token_details = f"""
+                    <div class="token-details">
+                        <h4>Token</h4>
+                        <table class="details-table">
+                            <tr><td class="label">Authorization</td><td class="value token">{auth_header}</td></tr>
+                        </table>
+                    </div>
+                    """ if auth_header and auth_header != 'N/A' else ''
+
+                    # 响应详情（在新格式中，响应数据在同一 step）
+                    resp_body = exec_result.get('response_body', '')
+                    status_code = exec_result.get('status_code', 'N/A')
+                    if resp_body:
+                        try:
+                            formatted_body = json.dumps(json.loads(resp_body), indent=2, ensure_ascii=False)
+                        except:
+                            formatted_body = resp_body
+
+                        response_details = f"""
+                        <div class="response-details">
+                            <h4>响应</h4>
+                            <table class="details-table">
+                                <tr><td class="label">状态码</td><td class="value">{status_code}</td></tr>
+                            </table>
+                            <details open>
+                                <summary>响应体</summary>
+                                <pre class="code-block">{formatted_body}</pre>
+                            </details>
+                        </div>
+                        """
 
                 elif step_name == 'response' or 'analysis' in step:
                     # 响应详情
                     status_code = exec_result.get('status_code', 'N/A')
-                    resp_body = exec_result.get('body', '')
-                    resp_headers = exec_result.get('headers', {})
+                    resp_body = exec_result.get('response_body', '')
 
                     # 格式化响应体
                     try:
@@ -316,28 +657,41 @@ class ReportGenerator:
 
                     response_details = f"""
                     <div class="response-details">
-                        <h4>响应信息</h4>
+                        <h4>响应</h4>
                         <table class="details-table">
                             <tr><td class="label">状态码</td><td class="value">{status_code}</td></tr>
                         </table>
-                        <details>
+                        <details open>
                             <summary>响应体</summary>
                             <pre class="code-block">{formatted_body}</pre>
                         </details>
                     </div>
                     """
 
+            # 只在测试失败时显示失败原因
+            failure_display = f'<div class="failure-reason"><strong>失败原因：</strong>{failure_reason}</div>' if not result.get('passed') and failure_reason else ''
+
             details_html += f"""
-    <div class="case {status_class}">
+    <div class="case {status_class} {bg_class}" id="{case_anchor}">
         <div class="case-header">
             <span class="case-id">[{case_id}]</span>
             <span class="case-title">{title}</span>
             <span class="status-badge {status_class}">{status_text}</span>
         </div>
         {request_details}
+        {token_details}
         {response_details}
-        {f'<div class="failure-reason"><strong>失败原因：</strong>{failure_reason}</div>' if failure_reason else ''}
+        {failure_display}
     </div>
+"""
+
+            # 侧边栏用例项
+            sidebar_html += f"""
+            <a href="#{case_anchor}" class="sidebar-case {status_class} {bg_class}" onclick="selectCase(this)">
+                <span class="sidebar-case-id">{case_id}</span>
+                <span class="sidebar-case-title">{title}</span>
+                <span class="sidebar-status-indicator {status_class}"></span>
+            </a>
 """
 
         html_content = f"""<!DOCTYPE html>
@@ -357,18 +711,132 @@ class ReportGenerator:
             --text-primary: #1e293b;
             --text-secondary: #64748b;
             --border-color: #e2e8f0;
+            --sidebar-width: 280px;
+        }}
+        * {{
+            box-sizing: border-box;
+        }}
+        html {{
+            scroll-behavior: smooth;
         }}
         body {{
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
             margin: 0;
-            padding: 20px;
             background: var(--bg-color);
             color: var(--text-primary);
             line-height: 1.6;
         }}
+        .main-wrapper {{
+            display: flex;
+            min-height: 100vh;
+        }}
+        /* 左侧边栏 */
+        .sidebar {{
+            width: var(--sidebar-width);
+            background: var(--card-bg);
+            border-right: 1px solid var(--border-color);
+            height: 100vh;
+            position: fixed;
+            left: 0;
+            top: 0;
+            overflow-y: auto;
+            z-index: 100;
+            display: flex;
+            flex-direction: column;
+        }}
+        .sidebar-header {{
+            padding: 20px;
+            border-bottom: 1px solid var(--border-color);
+            background: linear-gradient(135deg, var(--primary-color) 0%, #3b5bdb 100%);
+            color: white;
+        }}
+        .sidebar-header h2 {{
+            margin: 0;
+            font-size: 16px;
+            font-weight: 600;
+        }}
+        .sidebar-stats {{
+            display: flex;
+            gap: 8px;
+            margin-top: 10px;
+            font-size: 12px;
+        }}
+        .sidebar-stat {{
+            padding: 2px 8px;
+            border-radius: 10px;
+            background: rgba(255,255,255,0.2);
+        }}
+        .sidebar-stat.passed {{ background: rgba(16, 185, 129, 0.3); }}
+        .sidebar-stat.failed {{ background: rgba(239, 68, 68, 0.3); }}
+        .sidebar-case-list {{
+            flex: 1;
+            overflow-y: auto;
+            padding: 10px;
+        }}
+        .sidebar-case {{
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding: 10px 12px;
+            border-radius: 8px;
+            text-decoration: none;
+            color: var(--text-primary);
+            font-size: 13px;
+            margin-bottom: 4px;
+            transition: all 0.2s ease;
+            border: 1px solid transparent;
+        }}
+        .sidebar-case:hover {{
+            background: var(--bg-color);
+        }}
+        .sidebar-case.active {{
+            background: #eef2ff;
+            border-color: var(--primary-color);
+        }}
+        .sidebar-case.passed .sidebar-status-indicator {{ background: var(--success-color); }}
+        .sidebar-case.failed .sidebar-status-indicator {{ background: var(--danger-color); }}
+        .sidebar-case.failed-5xx .sidebar-status-indicator {{ background: var(--danger-color); }}
+        .sidebar-case.active.passed .sidebar-status-indicator {{ background: var(--success-color); }}
+        .sidebar-case.active.failed .sidebar-status-indicator {{ background: var(--danger-color); }}
+        .sidebar-case.active.failed-5xx .sidebar-status-indicator {{ background: var(--danger-color); }}
+        /* 背景色样式 */
+        .sidebar-case.bg-passed {{ background: #d1fae5; }}
+        .sidebar-case.bg-passed:hover {{ background: #a7f3d0; }}
+        .sidebar-case.bg-passed.active {{ background: #6ee7b7; }}
+        .sidebar-case.bg-failed {{ background: #fef3c7; }}
+        .sidebar-case.bg-failed:hover {{ background: #fde68a; }}
+        .sidebar-case.bg-failed.active {{ background: #fcd34d; }}
+        .sidebar-case.bg-failed-5xx {{ background: #fee2e2; }}
+        .sidebar-case.bg-failed-5xx:hover {{ background: #fecaca; }}
+        .sidebar-case.bg-failed-5xx.active {{ background: #fca5a5; }}
+        .sidebar-status-indicator {{
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            flex-shrink: 0;
+        }}
+        .sidebar-case-id {{
+            font-weight: 600;
+            color: var(--text-secondary);
+            font-size: 12px;
+            min-width: 45px;
+        }}
+        .sidebar-case-title {{
+            flex: 1;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }}
+        /* 主内容区 */
+        .main-content {{
+            flex: 1;
+            margin-left: var(--sidebar-width);
+            padding: 20px 30px;
+            min-height: 100vh;
+        }}
         .container {{
-            max-width: 1200px;
-            margin: 0 auto;
+            max-width: 100%;
+            margin: 0;
         }}
         h1 {{
             color: var(--primary-color);
@@ -438,6 +906,22 @@ class ReportGenerator:
         .case.failed .case-header {{
             border-left: 4px solid var(--danger-color);
         }}
+        .case.failed-5xx .case-header {{
+            border-left: 4px solid var(--danger-color);
+        }}
+        /* 卡片背景色 */
+        .case.bg-passed {{
+            background: #f0fdf4;
+            border: 1px solid #bbf7d0;
+        }}
+        .case.bg-failed {{
+            background: #fffbeb;
+            border: 1px solid #fde68a;
+        }}
+        .case.bg-failed-5xx {{
+            background: #fef2f2;
+            border: 1px solid #fecaca;
+        }}
         .case-id {{
             font-weight: bold;
             color: var(--text-secondary);
@@ -461,14 +945,17 @@ class ReportGenerator:
             background: #fee2e2;
             color: #dc2626;
         }}
-        .request-details, .response-details {{
+        .request-details, .response-details, .token-details {{
             padding: 15px 20px;
             border-bottom: 1px solid var(--border-color);
         }}
-        .request-details h4, .response-details h4 {{
+        .request-details h4, .response-details h4, .token-details h4 {{
             margin: 0 0 12px 0;
             color: var(--primary-color);
             font-size: 14px;
+        }}
+        .token-details {{
+            background: #f8fafc;
         }}
         .details-table {{
             width: 100%;
@@ -534,61 +1021,153 @@ class ReportGenerator:
             font-size: 12px;
             margin-top: 30px;
         }}
+        /* 滚动到顶部按钮 */
+        .scroll-top-btn {{
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            width: 40px;
+            height: 40px;
+            border-radius: 50%;
+            background: var(--primary-color);
+            color: white;
+            border: none;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 18px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.2);
+            z-index: 1000;
+            opacity: 0.8;
+            transition: opacity 0.2s;
+        }}
+        .scroll-top-btn:hover {{
+            opacity: 1;
+        }}
     </style>
 </head>
 <body>
-    <div class="container">
-        <h1>{report_name} - 测试报告</h1>
-
-        <div class="summary">
-            <h2>测试汇总</h2>
-            <div class="stats">
-                <div class="stat">
-                    <div class="number">{total}</div>
-                    <div class="label">总数</div>
+    <div class="main-wrapper">
+        <!-- 左侧边栏 -->
+        <div class="sidebar">
+            <div class="sidebar-header">
+                <h2>{report_name}</h2>
+                <div class="sidebar-stats">
+                    <span class="sidebar-stat">{total}个用例</span>
+                    <span class="sidebar-stat passed">{passed}通过</span>
+                    <span class="sidebar-stat failed">{failed}失败</span>
                 </div>
-                <div class="stat passed">
-                    <div class="number">{passed}</div>
-                    <div class="label">通过</div>
-                </div>
-                <div class="stat failed">
-                    <div class="number">{failed}</div>
-                    <div class="label">失败</div>
-                </div>
-                <div class="stat">
-                    <div class="number">{pass_rate}%</div>
-                    <div class="label">通过率</div>
-                </div>
+            </div>
+            <div class="sidebar-case-list">
+{sidebar_html}
             </div>
         </div>
 
-        <h2>测试详情</h2>
+        <!-- 主内容区 -->
+        <div class="main-content">
+            <div class="container">
+                <h1>{report_name} - 测试报告</h1>
+
+                <div class="summary">
+                    <h2>测试汇总</h2>
+                    <div class="stats">
+                        <div class="stat">
+                            <div class="number">{total}</div>
+                            <div class="label">总数</div>
+                        </div>
+                        <div class="stat passed">
+                            <div class="number">{passed}</div>
+                            <div class="label">通过</div>
+                        </div>
+                        <div class="stat failed">
+                            <div class="number">{failed}</div>
+                            <div class="label">失败</div>
+                        </div>
+                        <div class="stat">
+                            <div class="number">{pass_rate}%</div>
+                            <div class="label">通过率</div>
+                        </div>
+                    </div>
+                </div>
+
+                <h2>测试详情</h2>
 {details_html}
 
-        <div class="timestamp">
-            报告生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+                <div class="timestamp">
+                    报告生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+                </div>
+            </div>
         </div>
     </div>
+
+    <!-- 滚动到顶部按钮 -->
+    <button class="scroll-top-btn" onclick="scrollToTop()" title="回到顶部">↑</button>
+
+    <script>
+        // 高亮当前选中的用例
+        function selectCase(element) {{
+            // 移除其他 active 状态
+            document.querySelectorAll('.sidebar-case').forEach(el => el.classList.remove('active'));
+            // 添加当前 active 状态
+            element.classList.add('active');
+        }}
+
+        // 滚动监听，高亮可见的用例
+        const caseElements = document.querySelectorAll('.case');
+        const sidebarLinks = document.querySelectorAll('.sidebar-case');
+
+        function updateActiveCase() {{
+            let currentCase = '';
+
+            caseElements.forEach((caseEl, index) => {{
+                const rect = caseEl.getBoundingClientRect();
+                if (rect.top >= 0 && rect.top <= 200) {{
+                    currentCase = 'case-' + index;
+                }}
+            }});
+
+            sidebarLinks.forEach(link => {{
+                link.classList.remove('active');
+                if (link.getAttribute('href') === '#' + currentCase) {{
+                    link.classList.add('active');
+                }}
+            }});
+        }}
+
+        // 滚动到顶部
+        function scrollToTop() {{
+            window.scrollTo({{ top: 0, behavior: 'smooth' }});
+        }}
+
+        // 监听滚动事件
+        window.addEventListener('scroll', updateActiveCase);
+
+        // 初始化时高亮第一个
+        if (sidebarLinks.length > 0) {{
+            sidebarLinks[0].classList.add('active');
+        }}
+    </script>
 </body>
 </html>
 """
 
         return html_content
 
-    def _update_latest_link(self, report_output_dir: Path) -> None:
+    def _update_latest_link(self, link_path: Path, target_dir: Path) -> None:
         """更新 latest 链接
 
         Args:
-            report_output_dir: 报告输出目录
+            link_path: 链接路径
+            target_dir: 目标目录
         """
-        latest_link = self.reports_dir / "latest"
-        if latest_link.exists() or latest_link.is_symlink():
-            latest_link.unlink()
+        if link_path.exists() or link_path.is_symlink():
+            link_path.unlink()
         try:
-            latest_link.symlink_to(report_output_dir)
+            link_path.symlink_to(target_dir)
         except OSError:
             # Windows 不支持 symlink，复制一份
             latest_dir = self.reports_dir / "latest"
             if latest_dir.exists():
                 shutil.rmtree(latest_dir)
-            shutil.copytree(report_output_dir, latest_dir)
+            shutil.copytree(target_dir, latest_dir)

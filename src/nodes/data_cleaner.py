@@ -2,10 +2,12 @@
 数据清洗节点模块
 
 调用 LLM 将原始接口文档转换为标准化 JSON 格式。
+同时支持直接解析 OpenAPI 格式。
 """
 
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -24,16 +26,34 @@ class DataCleaner:
     """
 
     # 系统提示词模板（已压缩）
-    SYSTEM_PROMPT = """将API文档转换为JSON数组，每条记录包含：
-- doc_id, filename, file_type, document_format
-- endpoint_path, http_method, endpoint_summary
-- request_parameters (数组), response_status_codes (数组)
-- tags, category
+    SYSTEM_PROMPT = """将API文档转换为标准JSON数组，每条记录必须包含以下字段：
 
-要求：
-- HTTP方法大写
-- request_parameters是数组
-- 直接输出JSON数组，不要```json包裹"""
+## 必填字段
+- endpoint_path: API路径，如 "/api/v1/user/nurse/recommend"
+- http_method: HTTP方法，必须大写，如 "GET", "POST"
+- endpoint_summary: 接口名称/概要
+- request_parameters: 参数数组，每个参数包含：
+  * name: 参数名
+  * in: 参数位置（query, path, body, header）
+  * type: 参数类型（string, integer, number, boolean）
+  * required: 是否必填（true/false）
+  * description: 参数描述
+  * example: 示例值
+  * enum_values: 枚举值数组（如果是枚举类型）
+- response_status_codes: 响应状态码数组，如 [{"code": 200, "description": "成功"}]
+
+## 选填字段
+- endpoint_description: 接口详细描述
+- tags: 标签数组，如 ["技师查询"]
+- category: 分类，如 "技师"
+
+## 关键要求
+1. **必须提取所有参数**：包括必填和可选参数
+2. **展开$ref引用**：查找components/schemas中的定义，提取所有字段
+3. **HTTP方法必须大写**
+4. **直接输出JSON数组**，不要任何其他文字
+5. **不要使用```json代码块包裹**
+6. **响应必须完整，以 ] 结尾"""
 
     def __init__(
         self,
@@ -108,7 +128,6 @@ class DataCleaner:
                     endpoint_summary = Path(filename).stem.replace('_OpenAPI', '')
 
                 # 清理文件名：移除特殊字符，只保留中文、英文、数字
-                import re
                 summary_name = re.sub(r'[^\w\u4e00-\u9fff]', '', endpoint_summary)
                 summary_name = summary_name.replace(' ', '') if summary_name else 'unknown'
 
@@ -163,7 +182,6 @@ class DataCleaner:
                         endpoint_summary = Path(filename).stem.replace('_OpenAPI', '')
 
                     # 清理文件名：移除特殊字符，只保留中文、英文、数字
-                    import re
                     summary_name = re.sub(r'[^\w\u4e00-\u9fff]', '', endpoint_summary)
                     summary_name = summary_name.replace(' ', '') if summary_name else 'unknown'
 
@@ -205,6 +223,237 @@ class DataCleaner:
 
         return sorted(set(files))
 
+    def _is_openapi_format(self, content: str) -> bool:
+        """检测是否为 OpenAPI 格式
+
+        Args:
+            content: 文件内容
+
+        Returns:
+            是否为 OpenAPI 格式
+        """
+        return '"openapi"' in content or '"swagger"' in content
+
+    def _parse_openapi_directly(self, content: str, file_path: Path) -> Optional[List[Dict[str, Any]]]:
+        """直接解析 OpenAPI 格式文档
+
+        Args:
+            content: 文件内容
+            file_path: 文件路径
+
+        Returns:
+            解析后的接口列表，失败返回 None
+        """
+        try:
+            data = json.loads(content)
+            if not isinstance(data, dict):
+                return None
+
+            # 检查是否为 OpenAPI 格式
+            if 'openapi' not in data and 'swagger' not in data:
+                return None
+
+            paths = data.get('paths', {})
+            if not paths:
+                return None
+
+            # 提取 schemas 用于展开 $ref
+            # 注意：schemas 可能在 components.schemas 下，也可能在 components 下直接定义
+            schemas = {}
+            components = data.get('components', {})
+            if 'schemas' in components:
+                schemas = components['schemas']
+            else:
+                # schemas 直接在 components 下定义（如 NurseRecommendRequest）
+                standard_keys = ['securitySchemes', 'security', 'parameters', 'responses', 'requestBodies']
+                for key, value in components.items():
+                    if key not in standard_keys and isinstance(value, dict):
+                        schemas[key] = value
+
+            # 提取 security schemes
+            security_schemes = {}
+            if 'securitySchemes' in components:
+                security_schemes = components['securitySchemes']
+
+            interfaces = []
+            timestamp = datetime.now(timezone.utc).isoformat()
+            file_hash = hashlib.md5(content.encode()).hexdigest()
+            file_type = file_path.suffix.lower()
+
+            for path, methods in paths.items():
+                if not path.startswith('/'):
+                    continue
+
+                for http_method, operation in methods.items():
+                    if http_method.lower() not in ['get', 'post', 'put', 'delete', 'patch']:
+                        continue
+
+                    # 基本信息
+                    operation_id = operation.get('operationId', '')
+                    summary = operation.get('summary', '')
+                    description = operation.get('description', '')
+                    tags = operation.get('tags', [])
+
+                    # 提取 parameters
+                    parameters = []
+                    params_from_spec = operation.get('parameters', [])
+
+                    for param in params_from_spec:
+                        param_name = param.get('name', '')
+                        param_in = param.get('in', 'query')
+                        param_required = param.get('required', False)
+                        param_desc = param.get('description', '')
+                        schema = param.get('schema', {})
+
+                        # 检查 schema 中是否有 $ref
+                        if '$ref' in schema:
+                            ref_path = schema.get('$ref', '')
+                            ref_schema_name = ref_path.split('/')[-1] if '/' in ref_path else ref_path
+                            if ref_schema_name in schemas:
+                                # 展开 $ref schema 获取所有字段
+                                schema_fields = self._extract_schema_fields(schemas[ref_schema_name], schemas)
+                                for field in schema_fields:
+                                    field['in'] = param_in
+                                    field['required'] = field.get('required', False) or param_required
+                                    if not field.get('description'):
+                                        field['description'] = param_desc
+                                    parameters.append(field)
+                                continue
+
+                        # 普通参数（非 $ref）
+                        if param_name:
+                            param_info = {
+                                'name': param_name,
+                                'in': param_in,
+                                'type': schema.get('type', 'string') if schema else 'string',
+                                'required': param_required,
+                                'description': param_desc,
+                            }
+
+                            # 从 schema 获取更多信息
+                            if schema:
+                                if 'format' in schema:
+                                    param_info['format'] = schema['format']
+                                if 'example' in schema:
+                                    param_info['example'] = schema['example']
+                                if 'enum' in schema:
+                                    param_info['enum_values'] = schema['enum']
+
+                            parameters.append(param_info)
+
+                    # 如果有 request body，尝试展开
+                    request_body = operation.get('requestBody', {})
+                    if request_body:
+                        content = request_body.get('content', {}).get('application/json', {})
+                        schema_ref = content.get('schema', {}).get('$ref', '')
+                        if schema_ref:
+                            schema_name = schema_ref.split('/')[-1]
+                            if schema_name in schemas:
+                                body_schema = schemas[schema_name]
+                                body_params = self._extract_schema_fields(body_schema, schemas)
+                                for bp in body_params:
+                                    bp['in'] = 'body'
+                                    bp['name'] = bp.pop('field_name', bp.get('name', ''))
+                                parameters.extend(body_params)
+
+                    # 提取响应状态码
+                    responses = operation.get('responses', {})
+                    response_codes = []
+                    for status_code, response_spec in responses.items():
+                        desc = ''
+                        if 'description' in response_spec:
+                            desc = response_spec['description']
+                        elif '$ref' in response_spec:
+                            # 处理响应 $ref（简化处理）
+                            pass
+                        response_codes.append({
+                            'code': int(status_code) if status_code.isdigit() else status_code,
+                            'description': desc
+                        })
+
+                    # 分类标签
+                    category = ''
+                    if tags:
+                        category = tags[0] if len(tags) == 1 else '混合'
+
+                    interface = {
+                        'endpoint_path': path,
+                        'http_method': http_method.upper(),
+                        'endpoint_summary': summary,
+                        'endpoint_description': description,
+                        'request_parameters': parameters,
+                        'response_status_codes': response_codes,
+                        'tags': tags,
+                        'category': category,
+                        'filename': file_path.name,
+                        'file_type': file_type,
+                        'file_hash': file_hash,
+                        'document_format': 'openapi',
+                        'uploaded_at': timestamp,
+                        'created_at': timestamp,
+                        'updated_at': timestamp,
+                    }
+                    interfaces.append(interface)
+
+            if interfaces:
+                print(f"  -> 直接解析成功: {len(interfaces)} 个接口")
+                return interfaces
+
+            return None
+
+        except Exception as e:
+            print(f"  -> 直接解析失败: {e}")
+            return None
+
+    def _extract_schema_fields(self, schema: Dict, all_schemas: Dict) -> List[Dict]:
+        """从 schema 中提取字段信息
+
+        Args:
+            schema: Schema 定义
+            all_schemas: 所有 schemas
+
+        Returns:
+            字段列表
+        """
+        fields = []
+        properties = schema.get('properties', {})
+        required_fields = schema.get('required', [])
+
+        for field_name, field_schema in properties.items():
+            field_info = {
+                'field_name': field_name,
+                'name': field_name,
+                'type': field_schema.get('type', 'string'),
+                'description': field_schema.get('description', ''),
+                'required': field_name in required_fields,
+            }
+
+            # 获取示例值
+            if 'example' in field_schema:
+                field_info['example'] = field_schema['example']
+            elif 'default' in field_schema:
+                field_info['example'] = field_schema['default']
+
+            # 获取枚举值
+            if 'enum' in field_schema:
+                field_info['enum_values'] = field_schema['enum']
+
+            # 处理嵌套 $ref
+            if '$ref' in field_schema:
+                ref_name = field_schema['$ref'].split('/')[-1]
+                if ref_name in all_schemas:
+                    nested_fields = self._extract_schema_fields(all_schemas[ref_name], all_schemas)
+                    for nf in nested_fields:
+                        nf['name'] = f"{field_name}.{nf['name']}"
+                        # 继承父级的 required 状态
+                        nf['required'] = nf.get('required', False) or field_name in required_fields
+                    fields.extend(nested_fields)
+                    continue
+
+            fields.append(field_info)
+
+        return fields
+
     def _process_document(self, file_path: Path) -> List[Dict[str, Any]]:
         """处理单个文档
 
@@ -214,8 +463,6 @@ class DataCleaner:
         Returns:
             提取的接口数据列表
         """
-        import requests as req
-
         # 读取文档内容
         with open(file_path, 'r', encoding='utf-8') as f:
             content = f.read()
@@ -225,7 +472,20 @@ class DataCleaner:
 
         # 确定文档格式
         file_type = file_path.suffix.lower()
-        if file_type in ['.yaml', '.yml']:
+
+        # 首先检测是否为 OpenAPI 格式
+        is_openapi = self._is_openapi_format(content)
+
+        # 如果是 OpenAPI JSON，尝试直接解析
+        if is_openapi and file_type == '.json':
+            print(f"  检测到 OpenAPI 格式，尝试直接解析...")
+            direct_result = self._parse_openapi_directly(content, file_path)
+            if direct_result:
+                return direct_result
+            print(f"  直接解析失败，回退到 LLM 处理")
+
+        # 确定文档格式描述
+        if is_openapi:
             document_format = 'openapi'
         elif file_type == '.json':
             document_format = 'postman'
@@ -235,42 +495,25 @@ class DataCleaner:
             document_format = 'unknown'
 
         # 构建提示词
-        user_prompt = f"请分析以下{file_path.name}文件并转换为标准JSON格式：\n\n{content}"
+        user_prompt = f"请分析以下{file_path.name}文件（格式: {document_format}）并转换为标准JSON格式：\n\n{content}"
 
-        # 直接使用 requests 调用 API
-        api_key = self.config.get('llm.api_key')
-        model = self.config.get('llm.model', 'abab6.5-chat')
-
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}"
-        }
-
-        payload = {
-            "model": model,
-            "messages": [
+        # 使用 LLM 客户端调用（带日志记录）
+        response_text = self.llm_client.chat(
+            messages=[
                 {"role": "system", "content": self.system_prompt},
                 {"role": "user", "content": user_prompt}
             ],
-            "temperature": 0.3,
-            "max_tokens": 4096
-        }
-
-        response = req.post(
-            "https://api.minimax.chat/v1/chat/completions",
-            headers=headers,
-            json=payload,
-            timeout=120
+            temperature=0.1,  # 降低温度提高准确性
+            max_tokens=8192,  # 增加 token 限制
+            phase=f"数据清洗-{file_path.name}"
         )
-        response.raise_for_status()
-        response_text = response.json()["choices"][0]["message"]["content"]
         json_content = self.llm_client._extract_json(response_text)
 
         # 解析 JSON
         try:
             result = json.loads(json_content)
-        except json.JSONDecodeError:
-            print(f"警告: JSON解析失败，使用空数组")
+        except json.JSONDecodeError as e:
+            print(f"  警告: JSON解析失败 ({e})，使用空数组")
             result = []
 
         # 处理结果

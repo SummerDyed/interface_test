@@ -10,7 +10,8 @@
       "Bash(git add:*)",
       "Bash(git commit -m:*)",
       "Bash(ls:*)",
-      "Bash(dir:*)"
+      "Bash(dir:*)",
+      "Bash(git reset)"
     ]
   }
 }

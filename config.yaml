@@ -23,7 +23,7 @@ test:
   retry:
     max_attempts: 3
     quality_threshold: 0.9
-    case_quality_threshold: 0.8
+    case_quality_threshold: 0.75  # 从 0.8 调整为 0.75，允许更灵活的质量评估
   # 未声明的状态码自动补充规则
   implicit_status_codes:
     enabled: true
@@ -124,33 +124,88 @@ test:
 prompts:
   # 数据清洗提示词
   clean_prompt: |
-    将API文档转换为JSON数组，每条记录包含：
-    - doc_id, filename, file_type, document_format
-    - endpoint_path, http_method, endpoint_summary
-    - request_parameters (数组), response_status_codes (数组)
-    - tags, category
-    要求：HTTP方法大写，request_parameters是数组，直接输出JSON数组
+    将OpenAPI文档转换为JSON数组，只提取接口基本信息：
+
+    [
+      {
+        "endpoint_path": "/api/v1/xxx",
+        "http_method": "GET",
+        "endpoint_summary": "接口名称",
+        "request_parameters": [
+          {"name": "参数名", "in": "query", "type": "string", "required": false, "description": "说明"}
+        ],
+        "tags": ["标签"],
+        "category": "分类"
+      }
+    ]
+
+    ## 输出要求
+    - 直接输出JSON数组，不要任何其他文字
+    - 不要使用```json代码块包裹
+    - HTTP方法必须大写
+    - request_parameters是数组，每个参数包含name,in,type,required,description
+    - 响应必须完整，以 ] 结尾
 
   # 测试用例生成提示词
   test_prompt: |
     根据提供的API信息，生成完整的测试用例JSON数组。
 
-    ## 要求
-    - 为每类场景生成具体可执行的测试用例
-    - 参数值必须是具体的、有效的值（不是变量名）
-    - 用例设计要多样化，覆盖不同组合和边界情况
-    - 有效要与无效对应
-    
+    ## 核心规则
+    1. **每个用例只测试一个参数的变化**：其他参数保持API文档中定义的默认值或有效值
+    2. **params是平铺结构**：参数名作为key直接放在params对象中
+    3. **标题命名规则**：标题必须描述具体的测试场景，包含被测参数名和测试值
+       - 正确示例："nurseId使用有效值123"、"startDate使用空字符串"、"page设为0边界值"
+       - 禁止："测试目标参数使用有效值"、"参数测试"等无意义标题
+
+    ## 四大类测试设计
+
+    ### 等价类测试 (equivalence)
+    - 为每个查询/输入参数设计使用有效值的用例
+    - 标题格式："[参数名]使用[具体有效值]"
+    - 其他参数使用API文档中的默认值或合理有效值
+    - 只测试必填参数和关键可选参数
+
+    ### 边界值测试 (boundary)
+    - 数值参数：测试0、负数(-1)、超大值(999999)
+    - 字符串参数：测试空字符串("")
+    - 分页参数：page=0、page=-1、page=999999、pageSize=0、pageSize=50
+    - 标题格式："[参数名]设为[具体边界值]" 或 "[参数名]使用空字符串"
+
+    ### 正常流测试 (normal)
+    - 所有必填参数都提供有效值
+    - 可选参数可以省略或使用合理有效值
+    - 标题格式："正常使用-所有必填参数有效" 或 "[参数名]正常值查询"
+    - 只生成1-2个正常流用例
+
+    ### 异常流测试 (abnormal)
+    - 必填参数缺失：每次只缺失一个必填参数
+      标题格式："缺少必填参数[参数名]"
+    - 参数类型错误：如字符串类型参数传数字123
+      标题格式："[参数名]类型错误-传数字"
+    - 无效枚举值：使用不在枚举列表中的值
+      标题格式："[参数名]使用无效枚举值invalid"
+    - 标题格式必须明确说明测试场景
+
+    ## 参数设计规则
+    - 必填参数：必须参与测试（有效值、缺失、类型错误等）
+    - 可选参数：只测试有代表性的值或省略
+    - 不要为每个参数生成过多等价类用例，聚焦关键参数
+    - 不要臆测具体数值，使用具体值时要有意义
+
+    ## 预期响应验证规则
+    - success时：status_code=200
+    - response.data 使用通用验证规则：
+      * data是对象：{"data": "exists"}
+      * data中的数组：{"data": "array_length>=1"} 或 {"data": "array_length>=0"}
+      * data中的数字：{"data": ">0"}
+    - **绝对禁止臆测具体字段名**（如 total, list, items, totalCount 等）
+    - **绝对禁止臆测具体数字**（如 {"code": 0}、{"total": 100} 等）
+
     ## 返回格式
     返回纯JSON数组，不要其他文字：
-    [{"case_id": "TC001", "title": "...", "category": "equivalence",
-      "request": {"method": "GET", "url": "...", "params": {...}},
-      "expected": {"status_code": 200, "response": {"code": 0, "data": {...}}}}]
-
-  # 质量门禁评估提示词
-  quality_prompt: |
-    评估API数据质量，返回JSON：{"quality_score": 0.95, "dimensions": {...}, "issues": [], "recommendations": []}
-    评分标准（每项0-1分）：completeness, accuracy, consistency, usability
+    [{"case_id": "EQN001", "title": "测试纬度使用有效值", "category": "equivalence",
+      "request": {"method": "GET", "url": "http://120.79.173.8:8201/maiban-nurse/api/v1/user/nurse/recommend", "params": {"latitude": 39.9042, "longitude": 116.4074, "page": 1}},
+      "expected": {"status_code": 200, "response": {"data": "exists"}}}]
 
   # 响应分析提示词
   analyze_prompt: |

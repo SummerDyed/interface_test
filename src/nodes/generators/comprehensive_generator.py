@@ -13,7 +13,7 @@
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from src.llm_client import LLMClient
 
@@ -55,10 +55,15 @@ class ComprehensiveTestGenerator:
         """
         default_prompt = """生成API测试用例JSON数组，只包含指定类别。
 
+## 重要规则
+1. **必须包含所有必填参数**：测试用例的params必须包含API文档中标记为required=true的所有参数
+2. **使用文档中的示例值**：必填参数使用文档提供的example值
+3. **params是平铺结构**：直接包含所有参数名和值
+
 格式要求：
 [{"case_id": "TC001", "title": "...", "category": "equivalence",
-  "request": {"method": "GET", "url": "http://172.20.0.14:8082/api/v1/...", "params": {...}},
-  "expected": {"status_code": 200, "response": {"code": 0, "data": {"contains": true}}}}]
+  "request": {"method": "GET", "url": "...", "params": {"必填参数1": "示例值1", "必填参数2": "示例值2", "目标测试参数": "测试值"}},
+  "expected": {"status_code": 200, "response": {"data": "exists"}}}]
 
 只输出JSON数组，不要其他文字。"""
 
@@ -81,287 +86,242 @@ class ComprehensiveTestGenerator:
         api_data: Dict[str, Any],
         category: str,
         count: int,
-        retry_count: int = 0
+        retry_count: int = 0,
+        already_generated: Optional[List[Dict[str, Any]]] = None
     ) -> List[Dict[str, Any]]:
-        """按类别生成指定数量的测试用例
+        """按类别生成指定数量的测试用例（逐条生成，带多样性控制）
 
         Args:
             api_data: API数据
             category: 用例类别
             count: 需要生成的用例数量
             retry_count: 当前重试次数
+            already_generated: 已生成的用例列表（用于避免重复）
 
         Returns:
             该类别的测试用例列表
         """
-        max_retry = 5  # 增加重试次数
+        max_retry = 5
         user_prompt = self._format_api_for_prompt(api_data)
+        request_params = api_data.get('request_parameters', {})
+        params_info = self._extract_params_for_templates(request_params)
+        param_names = list(params_info.keys())
 
-        # 根据类别生成对应的提示词
+        # 如果没有指定参数名，使用默认列表
+        if not param_names:
+            param_names = ['param1', 'param2', 'param3', 'param4', 'param5']
+
+        # 计算需要测试的参数索引（每个参数测试一次，循环使用）
+        param_indices = [(i % len(param_names)) for i in range(count)]
+        unique_param_indices = []
+        seen = set()
+        for idx in param_indices:
+            if idx not in seen:
+                seen.add(idx)
+                unique_param_indices.append(idx)
+
+        # 如果已生成用例，提取已使用的参数-值组合
+        used_combinations = set()
+        if already_generated:
+            for case in already_generated:
+                if case.get('category') == category:
+                    params = case.get('request', {}).get('params', {})
+                    for pname, pvalue in params.items():
+                        used_combinations.add((pname, str(pvalue)))
+
+        # 根据类别生成对应的提示词（每次生成1个用例）
         if category == 'equivalence':
-            prompt = f"""{user_prompt}
+            prompt_template = """{user_prompt}
 
-# 任务：生成 {count} 个等价类测试用例
+# 任务：生成第 {idx} 个等价类测试用例
 
-## 关键要求（必须遵守）：
-1. 【必须】所有用例必须包含必填参数（required标记的参数），使用具体有效值
-2. 【禁止】只使用API文档中定义的参数，禁止添加未定义的参数（如page/pageSize等）
-3. 每个查询参数设计有效值和无效值的用例
-4. 枚举类型参数必须测试所有枚举值
-5. 设计至少 {max(3, count//3)} 个多条件组合查询
-6. 每个用例必须有独特的参数组合
+## 参数覆盖规则
+- 测试用例针对特定参数进行等价类划分测试
+- 其他参数固定使用API文档中定义的example值不变
+- 每个用例只改变目标参数的值为枚举值或有效值
 
-## 必填参数处理规则（严格遵守）：
-- 每个用例必须包含所有必填参数（查看API文档中required字段）
-- 必填参数使用具体有效值（不是变量名或占位符）
+## params 构建规则
+params 必须包含 API 文档中的全部参数，结构为扁平键值对：
+- 目标测试参数 {param_name}：使用枚举值或有效值
+- 其他所有参数：使用API文档中该参数定义的 example 值（不要改变）
 
-## 禁止使用的参数：
-- 分页参数（page, pageSize）：只有列表类API才需要
-- 与当前API无关的参数
-- 只使用当前API的request_parameters中定义的参数
+## 用例命名规则
+用例标题应描述具体的业务场景，禁止使用"[参数名]使用[具体值]"这种无意义格式。
+应使用有业务含义的描述，如："类目筛选"、"评分范围"、"近距离开放技师"、"高级认证技师"等。
 
-## expected 断言规则（严格遵守）：
-- 成功时：status_code=200, response.code=0
-- response.data 必须使用验证规则，不能用具体数字：
-  * data 是对象：用 "exists"
-  * data 中的数组：用 "array_length>=1" 或 "array_length>=0"
-  * data 中的数字：用 ">0"
-  * **绝对禁止**臆测字段名（total, list, items, availability_list 等）
-
-## 输出格式：
-```json
-[
-  {{
-    "case_id": "TC001",
-    "title": "场景描述",
-    "category": "equivalence",
-    "request": {{"method": "GET", "url": "...", "params": {{"参数名": "参数值"}}}},
-    "expected": {{
-      "status_code": 200,
-      "response": {{
-        "code": 0,
-        "data": "exists"
-      }}
-    }}
-  }}
-]
-```
-
-- 生成 {count} 个用例
-- 只返回JSON数组，不要其他文字
+只返回 1 个用例的JSON对象，不要其他文字。
 """
         elif category == 'boundary':
-            prompt = f"""{user_prompt}
+            prompt_template = """{user_prompt}
 
-# 任务：生成 {count} 个边界值测试用例
+# 任务：生成第 {idx} 个边界值测试用例
 
-## 关键要求（必须遵守）：
-1. 【必须】所有用例必须包含必填参数（required标记的参数），使用具体有效值
-2. 【禁止】只测试API文档中定义的参数的边界值，禁止添加未定义的参数
-3. 数值参数：测试0、负数、超大值(如99999)
-4. 字符串参数：测试空字符串""
-5. 枚举参数：测试无效枚举值
+## 参数覆盖规则
+- 测试用例针对特定参数进行边界值测试
+- 其他参数固定使用API文档中定义的example值不变
 
-## 必填参数处理规则（严格遵守）：
-- 每个用例必须包含所有必填参数（查看API文档中required字段）
-- 必填参数使用具体有效值（不是变量名或占位符）
+## params 构建规则
+params 必须包含 API 文档中的全部参数：
+- 目标测试参数 {param_name}：设置为边界值
+  * 数值类型参数：0, -1, 999999等
+  * 字符串/日期类型参数：空字符串 ""
+- 其他所有参数：使用API文档中该参数定义的 example 值（不要改变）
 
-## 禁止使用的参数：
-- 分页参数（page, pageSize）：只有列表类API才需要测试边界值
-- 与当前API无关的参数
-- 只测试当前API的request_parameters中定义的参数
+## 用例命名规则
+用例标题应描述具体的业务场景，禁止使用"[参数名]设为[边界值]"这种无意义格式。
+应使用有业务含义的描述，如："最小分页值"、"空开始日期"、"零页码"等。
 
-## expected 断言要求（必须遵守）：
-- 边界值错误时 status_code 为 400
-- response.code 为 40001 或其他错误码
-- response.message 必须包含错误描述关键词（如"参数错误"、"无效"、"超出范围"）
-- response.data 视情况可为空 {{}} 或包含具体验证
-
-## 输出格式示例：
-```json
-{{
-  "case_id": "TC001",
-  "title": "参数为零值",
-  "category": "boundary",
-  "request": {{"method": "GET", "url": "...", "params": {{"参数名": 0}}}},
-  "expected": {{
-    "status_code": 400,
-    "response": {{
-      "code": 40001,
-      "message": "参数错误",
-      "data": {{}}
-    }}
-  }}
-}}
-```
-
-- 生成 {count} 个用例，一个不能少
-- 返回纯JSON数组格式
-- 不要有任何其他文字或说明
+只返回 1 个用例的JSON对象，不要其他文字。
 """
         elif category == 'normal':
-            prompt = f"""{user_prompt}
+            prompt_template = """{user_prompt}
 
-# 任务：生成 {count} 个正常流测试用例
+# 任务：生成第 {idx} 个正常流测试用例
 
-## 关键要求（必须遵守）：
-1. 【必须】所有用例必须包含必填参数（required标记的参数），使用具体有效值
-2. 【禁止】只使用API文档中定义的参数，禁止添加未定义的参数
-3. 单条件查询：每个参数至少1个有效值用例
-4. 多条件组合：设计至少 {max(3, count//2)} 个组合查询
+## 参数覆盖规则
+- 测试用例验证API在正常输入下的功能
+- 其他参数固定使用API文档中定义的example值不变
 
-## 必填参数处理规则（严格遵守）：
-- 每个用例必须包含所有必填参数（查看API文档中required字段）
-- 必填参数使用具体有效值（不是变量名或占位符）
+## params 构建规则
+params 必须包含 API 文档中的全部参数：
+- 目标测试参数 {param_name}：使用有效值进行正常场景测试
+- 其他所有参数：使用API文档中该参数定义的 example 值（不要改变）
 
-## 禁止使用的参数：
-- 分页参数（page, pageSize）：只有列表类API才需要
-- 与当前API无关的参数
-- 只使用当前API的request_parameters中定义的参数
+## 用例命名规则
+用例标题应描述具体的业务场景，禁止使用"正常使用"或"测试参数有效值"这种无意义格式。
+应使用有业务含义的描述，如："近距离开放技师"、"高级认证技师"等。
 
-## expected 断言规则（严格遵守）：
-- 成功时：status_code=200, response.code=0
-- response.data 必须使用验证规则，不能用具体数字：
-  * data 是对象：用 "exists"
-  * data 中的数组：用 "array_length>=1" 或 "array_length>=0"
-  * data 中的数字：用 ">0"
-  * **绝对禁止**臆测字段名（total, list, items 等）
-
-## 输出格式：
-```json
-[
-  {{
-    "case_id": "TC001",
-    "title": "场景描述",
-    "category": "normal",
-    "request": {{"method": "GET", "url": "...", "params": {{"参数名": "参数值"}}}},
-    "expected": {{
-      "status_code": 200,
-      "response": {{
-        "code": 0,
-        "data": "exists"
-      }}
-    }}
-  }}
-]
-```
-
-- 生成 {count} 个用例
-- 只返回JSON数组，不要其他文字
+只返回 1 个用例的JSON对象，不要其他文字。
 """
         else:  # abnormal
-            prompt = f"""{user_prompt}
+            prompt_template = """{user_prompt}
 
-# 任务：生成 {count} 个异常流测试用例
+# 任务：生成第 {idx} 个异常流测试用例
 
-## 关键要求（必须遵守）：
-1. 【必须】所有用例必须包含必填参数（required标记的参数），使用具体有效值
-2. 【禁止】只测试API文档中定义的参数的异常情况，禁止添加未定义的参数
-3. 参数类型错误：数字字段传入字符串
-4. 参数值无效：使用不在枚举范围内的值
-5. 参数超范围：使用超过maximum的值
-6. 每种异常类型至少1个用例
+## 参数覆盖规则
+- 测试用例验证API对异常输入的处理
+- 其他参数固定使用API文档中定义的example值不变
+- 只将目标参数设置为异常值
 
-## 必填参数处理规则（严格遵守）：
-- 每个用例必须包含所有必填参数（查看API文档中required字段）
-- 必填参数使用具体有效值（不是变量名或占位符）
+## params 构建规则
+params 必须包含 API 文档中的全部参数：
+- 目标测试参数 {param_name}：设置为异常值
+  * 必填参数缺失：不传该参数（省略该字段）
+  * 类型错误：传字符串给数值参数
+  * 无效枚举值：传不在枚举范围内的值
+- 其他所有参数：使用API文档中该参数定义的 example 值（不要改变）
 
-## 禁止使用的参数：
-- 分页参数（page, pageSize）：只有列表类API才需要测试异常
-- 与当前API无关的参数
-- 只测试当前API的request_parameters中定义的参数
+## 用例命名规则
+用例标题应明确说明业务异常场景，禁止使用"异常流测试"或"测试参数异常"这种无意义格式。
+应使用有业务含义的描述，如："无效类目ID"、"缺失必填参数"、"类型错误"等。
 
-## expected 断言要求（必须遵守）：
-- 参数类型错误：status_code=400, code=40001, message包含"类型"
-- 参数值无效：status_code=400, code=40001, message包含"无效"
-- 参数超范围：status_code=400, code=40001, message包含"超出范围"
-- response.data 视情况可为空 {{}} 或包含具体验证
-
-## 输出格式示例：
-```json
-{{
-  "case_id": "TC001",
-  "title": "参数类型错误",
-  "category": "abnormal",
-  "request": {{"method": "GET", "url": "...", "params": {{"参数名": "字符串"}}}},
-  "expected": {{
-    "status_code": 400,
-    "response": {{
-      "code": 40001,
-      "message": "参数类型错误",
-      "data": {{}}
-    }}
-  }}
-}}
-```
-
-- 生成 {count} 个用例，一个不能少
-- 返回纯JSON数组格式
-- 不要有任何其他文字或说明
+只返回 1 个用例的JSON对象，不要其他文字。
 """
 
-        # 使用 LLM 生成
+        # 使用 LLM 逐条生成
         client = LLMClient(self.config)
-        try:
-            result = client.structured_output(
-                self.system_prompt,
-                prompt,
-                f"返回包含 {count} 个用例的JSON数组，每用例含case_id,title,category,request,expected",
-                limit_type='test_generate'
+        test_cases = []
+
+        for i in range(count):
+            # 获取当前要测试的参数名
+            param_name = param_names[i % len(param_names)]
+
+            # 格式化已使用的组合列表
+            used_list = ", ".join([f"{p}={v}" for p, v in used_combinations]) if used_combinations else "无"
+
+            # 填充提示词模板
+            current_prompt = prompt_template.format(
+                user_prompt=user_prompt,
+                idx=i + 1,
+                param_name=param_name,
+                used_list=used_list
             )
 
-            # 处理返回结果
-            if isinstance(result, list):
-                test_cases = result
-            elif isinstance(result, dict):
-                test_cases = self._extract_test_cases(result)
-            else:
-                test_cases = []
+            try:
+                endpoint_path = api_data.get('endpoint_path', 'unknown')
+                result = client.structured_output(
+                    self.system_prompt,
+                    current_prompt,
+                    "返回1个用例的JSON对象，包含case_id,title,category,request,expected",
+                    limit_type='test_generate',
+                    phase=f"测试用例生成-{category}-{endpoint_path}"
+                )
 
-            # 裁剪或填充到指定数量
-            if len(test_cases) > count:
-                test_cases = test_cases[:count]
-            elif len(test_cases) < count:
-                # 数量不足，触发重试
-                if retry_count < max_retry - 1:
-                    print(f"  警告: {category} 只生成 {len(test_cases)}/{count} 个用例，重试 ({retry_count + 1}/{max_retry})...")
-                    return self._generate_by_category(api_data, category, count, retry_count + 1)
+                # 处理返回结果
+                if isinstance(result, list):
+                    case = result[0] if result else None
+                elif isinstance(result, dict):
+                    case = self._extract_single_case(result)
                 else:
-                    # 重试次数用尽，生成补充用例（这是最后手段）
-                    missing = count - len(test_cases)
-                    print(f"  警告: {category} 重试后仍只有 {len(test_cases)} 个，补充 {missing} 个...")
-                    supplement_cases = self._generate_supplement_cases(api_data, category, missing, test_cases)
-                    test_cases.extend(supplement_cases)
+                    case = None
 
-            # 修复URL
-            test_cases = self._fix_case_urls(test_cases, api_data)
-            return test_cases
+                if case:
+                    case['case_id'] = f"{category[:3].upper()}{i+1:03d}"
+                    # 补充缺失的必填参数
+                    case = self._supplement_required_params(case, api_data)
+                    test_cases.append(case)
+                    # 记录已使用的参数-值组合
+                    params = case.get('request', {}).get('params', {})
+                    for pname, pvalue in params.items():
+                        used_combinations.add((pname, str(pvalue)))
+                else:
+                    supplement = self._generate_single_supplement(api_data, category, i, param_name)
+                    if supplement:
+                        test_cases.append(supplement)
 
-        except Exception as e:
-            if retry_count < max_retry - 1:
-                print(f"  生成失败: {e}，重试 ({retry_count + 1}/{max_retry})...")
-                return self._generate_by_category(api_data, category, count, retry_count + 1)
-            return []
+            except Exception as e:
+                print(f"  生成第 {i+1} 个用例失败: {e}，尝试补充...")
+                supplement = self._generate_single_supplement(api_data, category, i, param_name)
+                if supplement:
+                    test_cases.append(supplement)
 
-    def _generate_supplement_cases(
+        # 修复URL
+        test_cases = self._fix_case_urls(test_cases, api_data)
+        return test_cases
+
+    def _extract_single_case(self, result: Dict) -> Optional[Dict]:
+        """从 LLM 返回结果中提取单个测试用例
+
+        Args:
+            result: LLM 返回的结果
+
+        Returns:
+            单个测试用例字典
+        """
+        if isinstance(result, dict):
+            # 如果包含 case_id，说明是单个用例对象
+            if 'case_id' in result:
+                return result
+            # 尝试多种可能的字段名
+            test_cases = result.get('test_cases', [])
+            cases = result.get('cases', [])
+            data = result.get('data', [])
+            if test_cases and isinstance(test_cases, list):
+                return test_cases[0] if test_cases else None
+            if cases and isinstance(cases, list):
+                return cases[0] if cases else None
+            if data and isinstance(data, list):
+                return data[0] if data else None
+        return None
+
+    def _generate_single_supplement(
         self,
         api_data: Dict[str, Any],
         category: str,
-        missing: int,
-        existing_cases: List[Dict[str, Any]]
-    ) -> List[Dict[str, Any]]:
-        """生成补充用例（当LLM返回不足时）
+        index: int,
+        target_param: str = ""
+    ) -> Optional[Dict[str, Any]]:
+        """生成单个补充用例
 
         Args:
             api_data: API数据
             category: 用例类别
-            missing: 缺失数量
-            existing_cases: 已存在的用例
+            index: 用例索引
+            target_param: 目标测试参数名
 
         Returns:
-            补充的用例列表
+            补充的用例
         """
-        supplement_cases = []
         endpoint_path = api_data.get('endpoint_path', '')
         http_method = api_data.get('http_method', '').upper()
         request_params = api_data.get('request_parameters', {})
@@ -375,141 +335,128 @@ class ComprehensiveTestGenerator:
                 full_path = config_base_path.rstrip('/') + '/' + endpoint_path.lstrip('/')
         full_url = f"{base_url}{full_path}"
 
+        # 提取参数信息
+        params_info = self._extract_params_for_templates(request_params)
+
+        # 获取必填参数及其示例值，用于补充到所有测试用例
+        required_params = self._get_required_params_with_examples(params_info)
+
         # 根据类别生成补充用例
-        start_id = len(existing_cases) + 1
+        case_id = f"{category[:3].upper()}{index+1:03d}"
 
-        # 动态生成通用补充用例模板
-        supplement_templates = self._build_generic_templates(api_data, category)
-
-        for i in range(min(missing, len(supplement_templates))):
-            template = supplement_templates[i]
-            case = {
-                "case_id": f"{category[:3].upper()}{start_id + i:03d}",
-                "title": f"{template['desc']}",
+        if category == 'equivalence':
+            # 等价类 - 使用第一个枚举值或空参数
+            for param_name, param_info in params_info.items():
+                if param_info.get('enum_values'):
+                    # 合并必填参数和目标参数
+                    test_params = required_params.copy()
+                    test_params[param_name] = param_info['enum_values'][0]
+                    return {
+                        "case_id": case_id,
+                        "title": f"测试{param_name}枚举值{param_info['enum_values'][0]}",
+                        "category": category,
+                        "description": f"补充用例：测试{param_name}枚举值",
+                        "priority": "P2",
+                        "request": {
+                            "method": http_method,
+                            "url": full_url,
+                            "headers": {"Content-Type": "application/json"},
+                            "params": test_params,
+                        },
+                        "expected": {
+                            "status_code": 200,
+                            "response": {"code": 0, "data": "exists"}
+                        }
+                    }
+            # 没有枚举值时返回包含必填参数的用例
+            return {
+                "case_id": case_id,
+                "title": "使用必填参数查询",
                 "category": category,
-                "description": f"补充用例：{template['desc']}",
+                "description": "补充用例：使用必填参数查询",
                 "priority": "P2",
                 "request": {
                     "method": http_method,
                     "url": full_url,
                     "headers": {"Content-Type": "application/json"},
-                    "params": template.get("params", {}),
-                    "body": None if http_method in ['GET', 'DELETE'] else {}
+                    "params": required_params,
                 },
                 "expected": {
-                    "status_code": 200 if category == 'normal' else 400,
-                    "response": {"code": 0 if category == 'normal' else 40001}
+                    "status_code": 200,
+                    "response": {"code": 0, "data": "exists"}
                 }
             }
-            supplement_cases.append(case)
-
-        return supplement_cases
-
-    def _build_generic_templates(self, api_data: Dict[str, Any], category: str) -> List[Dict[str, Any]]:
-        """根据API参数动态生成通用补充用例模板
-
-        Args:
-            api_data: API数据
-            category: 用例类别
-
-        Returns:
-            用例模板列表
-        """
-        request_params = api_data.get('request_parameters', {})
-        http_method = api_data.get('http_method', '').upper()
-        templates = []
-
-        # 提取参数信息
-        params_info = self._extract_params_for_templates(request_params)
-
-        # 获取常见的参数名（用于边界值测试）
-        param_names = list(params_info.keys())
-
-        if category == 'equivalence':
-            # 等价类补充用例 - 基于实际参数
-            templates = [
-                {"params": {}, "desc": "无参数查询"},
-            ]
-            # 添加参数中的可选枚举值测试（如果有枚举参数）
-            for param_name, param_info in params_info.items():
-                if param_info.get('enum_values'):
-                    first_enum = param_info['enum_values'][0]
-                    templates.append({
-                        "params": {param_name: first_enum},
-                        "desc": f"测试{param_name}枚举值{first_enum}"
-                    })
-                    break
 
         elif category == 'boundary':
-            # 边界值补充用例 - 基于实际参数类型
-            templates = []
+            # 边界值 - 测试零值
             first_numeric_param = None
-            first_string_param = None
-
             for param_name, param_info in params_info.items():
-                ptype = param_info.get('type', 'string')
-                if not first_numeric_param and ptype in ['integer', 'number']:
+                if param_info.get('type') in ['integer', 'number']:
                     first_numeric_param = param_name
-                if not first_string_param and ptype == 'string':
-                    first_string_param = param_name
+                    break
 
-            # 数值参数边界
             if first_numeric_param:
-                templates.extend([
-                    {"params": {first_numeric_param: 0}, "desc": f"{first_numeric_param}为零值"},
-                    {"params": {first_numeric_param: -1}, "desc": f"{first_numeric_param}为负数"},
-                    {"params": {first_numeric_param: 99999}, "desc": f"{first_numeric_param}为超大值"},
-                ])
-            else:
-                # 无数值参数时使用通用示例
-                templates = [
-                    {"params": {"id": 0}, "desc": "ID为零值"},
-                    {"params": {"id": -1}, "desc": "ID为负数"},
-                    {"params": {"id": 99999}, "desc": "ID为超大值"},
-                ]
-
-            # 字符串参数边界
-            if first_string_param:
-                templates.append({"params": {first_string_param: ""}, "desc": f"{first_string_param}为空字符串"})
+                boundary_values = [0, -1]
+                value = boundary_values[index % len(boundary_values)]
+                titles = {0: "为零值", -1: "为负数"}
+                # 合并必填参数和目标参数
+                test_params = required_params.copy()
+                test_params[first_numeric_param] = value
+                return {
+                    "case_id": case_id,
+                    "title": f"{first_numeric_param}{titles.get(value, '')}",
+                    "category": category,
+                    "description": f"补充用例：{first_numeric_param}{titles.get(value, '')}",
+                    "priority": "P2",
+                    "request": {
+                        "method": http_method,
+                        "url": full_url,
+                        "headers": {"Content-Type": "application/json"},
+                        "params": test_params,
+                    },
+                    "expected": {
+                        "status_code": 400,
+                        "response": {"message": "参数错误"}
+                    }
+                }
+            # 默认 - 无法生成边界值用例时返回None，让调用方处理
+            return None
 
         elif category == 'normal':
-            # 正常流补充用例
-            templates = [
-                {"params": {}, "desc": "无参数查询"},
-            ]
+            # 正常流 - 返回None，让LLM生成更合适的用例
+            return None
 
         else:  # abnormal
-            # 异常流补充用例 - 基于参数类型
-            templates = []
+            # 异常流 - 测试类型错误
             first_numeric_param = None
-
             for param_name, param_info in params_info.items():
-                if param_info.get('type') in ['integer', 'number'] and not first_numeric_param:
+                if param_info.get('type') in ['integer', 'number']:
                     first_numeric_param = param_name
                     break
 
             if first_numeric_param:
-                templates = [
-                    {"params": {first_numeric_param: "not_a_number"}, "desc": f"{first_numeric_param}类型错误"},
-                    {"params": {first_numeric_param: -999999}, "desc": f"{first_numeric_param}超范围值"},
-                ]
-            else:
-                templates = [
-                    {"params": {"id": "invalid"}, "desc": "ID类型错误"},
-                    {"params": {"id": -999999}, "desc": "ID超范围值"},
-                ]
-
-            # 添加无效枚举值测试（如果有）
-            for param_name, param_info in params_info.items():
-                if param_info.get('enum_values'):
-                    invalid_value = "invalid_" + param_name
-                    templates.append({
-                        "params": {param_name: invalid_value},
-                        "desc": f"{param_name}无效枚举值"
-                    })
-                    break
-
-        return templates[:15]  # 最多15个模板
+                # 合并必填参数和目标参数
+                test_params = required_params.copy()
+                test_params[first_numeric_param] = "invalid_type"
+                return {
+                    "case_id": case_id,
+                    "title": f"{first_numeric_param}类型错误",
+                    "category": category,
+                    "description": f"补充用例：{first_numeric_param}类型错误",
+                    "priority": "P2",
+                    "request": {
+                        "method": http_method,
+                        "url": full_url,
+                        "headers": {"Content-Type": "application/json"},
+                        "params": test_params,
+                    },
+                    "expected": {
+                        "status_code": 400,
+                        "response": {"message": "参数错误"}
+                    }
+                }
+            # 默认 - 无法生成异常用例时返回None
+            return None
 
     def _extract_params_for_templates(self, request_params: Any) -> Dict[str, Dict]:
         """提取参数信息用于生成模板
@@ -518,7 +465,7 @@ class ComprehensiveTestGenerator:
             request_params: 请求参数
 
         Returns:
-            参数信息字典
+            参数信息字典，包含必填字段标记
         """
         params_info = {}
 
@@ -531,6 +478,7 @@ class ComprehensiveTestGenerator:
                         'type': field_schema.get('type', 'string'),
                         'enum_values': field_schema.get('enum', []),
                         'required': field_name in schema.get('required', []),
+                        'example': field_schema.get('example', ''),
                     }
                 return params_info
 
@@ -544,6 +492,7 @@ class ComprehensiveTestGenerator:
                                 'type': p.get('type', 'string'),
                                 'enum_values': p.get('enum', []),
                                 'required': p.get('required', False),
+                                'example': p.get('example', ''),
                             }
 
         # 情况2: list 格式（OpenAPI标准）
@@ -559,6 +508,7 @@ class ComprehensiveTestGenerator:
                                     'type': field.get('type', 'string'),
                                     'enum_values': field.get('enum', []),
                                     'required': field.get('required', False),
+                                    'example': field.get('example', ''),
                                 }
                     # 有 schema.properties
                     elif 'schema' in param and 'properties' in param.get('schema', {}):
@@ -569,9 +519,40 @@ class ComprehensiveTestGenerator:
                                     'type': field_schema.get('type', 'string'),
                                     'enum_values': field_schema.get('enum', []),
                                     'required': field_name in schema.get('required', []),
+                                    'example': field_schema.get('example', ''),
                                 }
+                    # 普通参数（可能来自展开的 $ref）
+                    else:
+                        param_name = param.get('name', '')
+                        if param_name:
+                            params_info[param_name] = {
+                                'type': param.get('type', 'string'),
+                                'enum_values': param.get('enum', []),
+                                'required': param.get('required', False),
+                                'example': param.get('example', ''),
+                            }
 
         return params_info
+
+    def _get_required_params_with_examples(self, params_info: Dict[str, Dict]) -> Dict[str, Any]:
+        """提取必填参数及其示例值
+
+        Args:
+            params_info: 参数信息字典
+
+        Returns:
+            必填参数字典 {参数名: 示例值}
+        """
+        required = {}
+        for name, info in params_info.items():
+            if info.get('required'):
+                # 只使用API文档中提供的示例值
+                # 不自动生成默认值，让LLM根据上下文生成合理的值
+                example = info.get('example')
+                if example:
+                    required[name] = example
+                # 没有示例值时不自动填充，由LLM根据接口语义生成
+        return required
 
     def _count_api_params(self, api_data: Dict[str, Any]) -> int:
         """统计API参数数量
@@ -586,52 +567,469 @@ class ComprehensiveTestGenerator:
         params_info = self._extract_params_for_templates(request_params)
         return max(len(params_info), 5)  # 最少5个参数
 
+    def _supplement_required_params(self, case: Dict[str, Any], api_data: Dict[str, Any]) -> Dict[str, Any]:
+        """补充测试用例的必填参数
+
+        如果测试用例缺少必填参数，使用API文档中的示例值补充。
+
+        Args:
+            case: 测试用例
+            api_data: API 数据
+
+        Returns:
+            补充后的测试用例
+        """
+        # 复制用例避免修改原始数据
+        case = case.copy()
+        if 'request' not in case:
+            return case
+
+        case['request'] = case['request'].copy()
+        params = case['request'].get('params', {})
+
+        # 获取必填参数
+        request_params = api_data.get('request_parameters', [])
+        params_info = self._extract_params_for_templates(request_params)
+        required_params = self._get_required_params_with_examples(params_info)
+
+        # 补充缺失的必填参数
+        supplemented = False
+        for param_name, example_value in required_params.items():
+            if param_name not in params:
+                params[param_name] = example_value
+                supplemented = True
+
+        if supplemented:
+            case['request']['params'] = params
+            case['description'] = case.get('description', '') + ' [已补充必填参数]'
+
+        return case
+
+    def _generate_all_categories(
+        self,
+        api_data: Dict[str, Any],
+        counts: Dict[str, int]
+    ) -> List[Dict[str, Any]]:
+        """分批生成测试用例（精度优先策略）
+
+        第一批：等价类 + 边界值（各8个，合计16个）
+        第二批：正常流 + 异常流（各6-8个，合计14个）
+
+        Args:
+            api_data: API数据
+            counts: 各类别需要生成的用例数量
+
+        Returns:
+            所有测试用例列表
+        """
+        user_prompt = self._format_api_for_prompt(api_data)
+        request_params = api_data.get('request_parameters', {})
+        params_info = self._extract_params_for_templates(request_params)
+        param_names = list(params_info.keys())
+
+        if not param_names:
+            param_names = ['param1', 'param2', 'param3', 'param4', 'param5']
+
+        params_list = ", ".join(param_names)
+        client = LLMClient(self.config)
+        endpoint_path = api_data.get('endpoint_path', 'unknown')
+
+        # ========== 第一批：等价类 + 边界值 ==========
+        # 构建输出格式字符串（避免嵌套 f-string 语法错误）
+        batch1_stats = f'"equivalence": {counts.get("equivalence", 8)}, "boundary": {counts.get("boundary", 8)}'
+        batch1_prompt = f"""{user_prompt}
+
+# 任务：生成等价类和边界值测试用例（共 {counts.get('equivalence', 8) + counts.get('boundary', 8)} 个）
+
+## API参数列表
+{params_list}
+
+## 等价类用例要求 ({counts.get('equivalence', 8)} 个)
+每个用例测试一个参数的有效值，确保覆盖所有参数。
+标题格式: "[参数名]使用[具体有效值]"
+示例: "nurseId使用有效值123"
+
+## 边界值用例要求 ({counts.get('boundary', 8)} 个)
+每个用例测试一个参数的边界值：
+- 数值参数: 0, -1
+- 字符串/日期: ""
+标题格式: "[参数名]设为[边界值]"
+示例: "startDate设为空字符串"
+
+## 输出格式
+{{"test_cases": [所有用例], "statistics": {{{batch1_stats}}}}}
+
+每个用例必须包含：case_id(EQU001开始), title, category, request(method/url/params), expected(status_code/response)
+
+只返回JSON。"""
+
+        # ========== 第二批：正常流 + 异常流 ==========
+        batch2_stats = f'"normal": {counts.get("normal", 6)}, "abnormal": {counts.get("abnormal", 8)}'
+        batch2_prompt = f"""{user_prompt}
+
+# 任务：生成正常流和异常流测试用例（共 {counts.get('normal', 6) + counts.get('abnormal', 8)} 个）
+
+## API参数列表
+{params_list}
+
+## 正常流用例要求 ({counts.get('normal', 6)} 个)
+所有必填参数使用有效值，测试API正常功能。
+标题格式: "正常使用" 或 "[参数名]正常查询"
+
+## 异常流用例要求 ({counts.get('abnormal', 8)} 个)
+每个用例测试一个参数的异常情况：
+- 必填参数缺失: 省略该参数（不要传null）
+- 类型错误: 传字符串给数值参数
+- 无效值: 传特殊值如 "invalid", "test"
+标题格式: "[参数名]缺失" 或 "[参数名]类型错误" 或 "[参数名]无效值"
+
+## 输出格式
+{{"test_cases": [所有用例], "statistics": {{{batch2_stats}}}}}
+
+每个用例必须包含：case_id(NOR001/ABN001开始), title, category, request(不包含不需要的参数), expected
+
+只返回JSON。"""
+
+        all_cases = []
+
+        try:
+            # 第一批：等价类 + 边界值
+            result1 = client.structured_output(
+                self.system_prompt,
+                batch1_prompt,
+                "返回包含test_cases数组的JSON",
+                limit_type='test_generate',
+                phase=f"测试用例生成-第一批-{endpoint_path}"
+            )
+            if isinstance(result1, dict):
+                batch1_cases = result1.get('test_cases', result1.get('cases', []))
+            elif isinstance(result1, list):
+                batch1_cases = result1
+            else:
+                batch1_cases = []
+
+            if batch1_cases:
+                all_cases.extend(batch1_cases)
+                print(f"  -> 第一批完成: {len(batch1_cases)} 个用例")
+        except Exception as e:
+            print(f"  -> 第一批失败，使用备用生成: {e}")
+            all_cases.extend(self._generate_fallback_batch(api_data, counts, ['equivalence', 'boundary']))
+
+        try:
+            # 第二批：正常流 + 异常流
+            result2 = client.structured_output(
+                self.system_prompt,
+                batch2_prompt,
+                "返回包含test_cases数组的JSON",
+                limit_type='test_generate',
+                phase=f"测试用例生成-第二批-{endpoint_path}"
+            )
+            if isinstance(result2, dict):
+                batch2_cases = result2.get('test_cases', result2.get('cases', []))
+            elif isinstance(result2, list):
+                batch2_cases = result2
+            else:
+                batch2_cases = []
+
+            if batch2_cases:
+                all_cases.extend(batch2_cases)
+                print(f"  -> 第二批完成: {len(batch2_cases)} 个用例")
+        except Exception as e:
+            print(f"  -> 第二批失败，使用备用生成: {e}")
+            all_cases.extend(self._generate_fallback_batch(api_data, counts, ['normal', 'abnormal']))
+
+        if not all_cases:
+            print("  -> LLM完全失败，使用完整备用生成...")
+            return self._generate_fallback(api_data, counts)
+
+        # 修复URL
+        all_cases = self._fix_case_urls(all_cases, api_data)
+        return all_cases
+
+    def _generate_fallback_batch(
+        self,
+        api_data: Dict[str, Any],
+        counts: Dict[str, int],
+        categories: list
+    ) -> List[Dict[str, Any]]:
+        """备用生成：只生成指定类别"""
+        endpoint_path = api_data.get('endpoint_path', '')
+        http_method = api_data.get('http_method', '').upper()
+        request_params = api_data.get('request_parameters', {})
+        params_info = self._extract_params_for_templates(request_params)
+
+        base_url = self.base_url.rstrip('/')
+        config_base_path = self.config.get('llm', {}).get('base_path', '')
+        full_path = config_base_path.rstrip('/') + '/' + endpoint_path.lstrip('/') if config_base_path else endpoint_path
+        full_url = f"{base_url}{full_path}"
+
+        # 提取路径参数
+        import re
+        path_params = {}
+        for pn in re.findall(r'\{(\w+)\}', endpoint_path):
+            path_params[pn] = '123' if 'Id' in pn or 'id' in pn else 'value'
+        for pn, pv in path_params.items():
+            full_url = full_url.replace(f'{{{pn}}}', str(pv))
+
+        test_cases = []
+        case_num = {'equivalence': 1, 'boundary': 1, 'normal': 1, 'abnormal': 1}
+
+        for cat in categories:
+            for i in range(counts.get(cat, 6)):
+                param_name = list(params_info.keys())[i % len(params_info)] if params_info else 'param1'
+                param_info = params_info.get(param_name, {})
+
+                if cat == 'equivalence':
+                    value = param_info.get('enum_values', [1, 2, 3])[0] if param_info.get('enum_values') else 123
+                    test_cases.append({
+                        "case_id": f"EQU{case_num['equivalence']:03d}",
+                        "title": f"{param_name}使用有效值",
+                        "category": "equivalence",
+                        "request": {"method": http_method, "url": full_url, "headers": {"Content-Type": "application/json"}, "params": {param_name: value}},
+                        "expected": {"status_code": 200, "response": {"data": "exists"}}
+                    })
+                    case_num['equivalence'] += 1
+
+                elif cat == 'boundary':
+                    ptype = param_info.get('type', 'string')
+                    value = 0 if ptype in ['integer', 'number'] else ""
+                    test_cases.append({
+                        "case_id": f"BOU{case_num['boundary']:03d}",
+                        "title": f"{param_name}设为边界值",
+                        "category": "boundary",
+                        "request": {"method": http_method, "url": full_url, "headers": {"Content-Type": "application/json"}, "params": {param_name: value}},
+                        "expected": {"status_code": 200, "response": {"data": "exists"}}
+                    })
+                    case_num['boundary'] += 1
+
+                elif cat == 'normal':
+                    test_cases.append({
+                        "case_id": f"NOR{case_num['normal']:03d}",
+                        "title": "正常使用所有参数",
+                        "category": "normal",
+                        "request": {"method": http_method, "url": full_url, "headers": {"Content-Type": "application/json"}, "params": {pn: pv for pn, pv in list(path_params.items())[:2]}},
+                        "expected": {"status_code": 200, "response": {"data": "exists"}}
+                    })
+                    case_num['normal'] += 1
+
+                elif cat == 'abnormal':
+                    test_cases.append({
+                        "case_id": f"ABN{case_num['abnormal']:03d}",
+                        "title": f"{param_name}无效值",
+                        "category": "abnormal",
+                        "request": {"method": http_method, "url": full_url, "headers": {"Content-Type": "application/json"}, "params": {param_name: "invalid"}},
+                        "expected": {"status_code": 400, "response": {"message": "参数错误"}}
+                    })
+                    case_num['abnormal'] += 1
+
+        return test_cases
+
+    def _generate_fallback(
+        self,
+        api_data: Dict[str, Any],
+        counts: Dict[str, int]
+    ) -> List[Dict[str, Any]]:
+        """备用生成方法：基于规则生成简单用例"""
+        endpoint_path = api_data.get('endpoint_path', '')
+        http_method = api_data.get('http_method', '').upper()
+        request_params = api_data.get('request_parameters', {})
+        params_info = self._extract_params_for_templates(request_params)
+
+        base_url = self.base_url.rstrip('/')
+        config_base_path = self.config.get('llm', {}).get('base_path', '')
+        if config_base_path:
+            full_path = config_base_path.rstrip('/') + '/' + endpoint_path.lstrip('/')
+        else:
+            full_path = endpoint_path
+        full_url = f"{base_url}{full_path}"
+
+        test_cases = []
+        case_num = 1
+
+        # 提取路径参数
+        import re
+        path_params = {}
+        param_matches = re.findall(r'\{(\w+)\}', endpoint_path)
+        for pn in param_matches:
+            if 'Id' in pn or 'id' in pn:
+                path_params[pn] = '123'
+            else:
+                path_params[pn] = 'value'
+
+        # 替换URL中的路径参数
+        for pn, pv in path_params.items():
+            full_url = full_url.replace(f'{{{pn}}}', str(pv))
+
+        # 生成等价类
+        for i in range(counts.get('equivalence', 8)):
+            param_name = list(params_info.keys())[i % len(params_info)] if params_info else 'param1'
+            param_info = params_info.get(param_name, {})
+            value = param_info.get('enum_values', [1, 2, 3])[0] if param_info.get('enum_values') else 123
+
+            test_cases.append({
+                "case_id": f"EQU{case_num:03d}",
+                "title": f"{param_name}使用有效值",
+                "category": "equivalence",
+                "request": {
+                    "method": http_method,
+                    "url": full_url,
+                    "headers": {"Content-Type": "application/json"},
+                    "params": {param_name: value}
+                },
+                "expected": {
+                    "status_code": 200,
+                    "response": {"data": "exists"}
+                }
+            })
+            case_num += 1
+
+        # 生成边界值
+        for i in range(counts.get('boundary', 8)):
+            param_name = list(params_info.keys())[i % len(params_info)] if params_info else 'param1'
+            param_info = params_info.get(param_name, {})
+            ptype = param_info.get('type', 'string')
+
+            if ptype in ['integer', 'number']:
+                value = 0 if i % 2 == 0 else -1
+            else:
+                value = ""
+
+            test_cases.append({
+                "case_id": f"BOU{case_num:03d}",
+                "title": f"{param_name}设为边界值",
+                "category": "boundary",
+                "request": {
+                    "method": http_method,
+                    "url": full_url,
+                    "headers": {"Content-Type": "application/json"},
+                    "params": {param_name: value}
+                },
+                "expected": {
+                    "status_code": 200,
+                    "response": {"data": "exists"}
+                }
+            })
+            case_num += 1
+
+        # 生成正常流
+        for i in range(counts.get('normal', 6)):
+            test_cases.append({
+                "case_id": f"NOR{case_num:03d}",
+                "title": "正常使用所有参数",
+                "category": "normal",
+                "request": {
+                    "method": http_method,
+                    "url": full_url,
+                    "headers": {"Content-Type": "application/json"},
+                    "params": {pn: pv for pn, pv in list(path_params.items())[:2]}
+                },
+                "expected": {
+                    "status_code": 200,
+                    "response": {"data": "exists"}
+                }
+            })
+            case_num += 1
+
+        # 生成异常流
+        for i in range(counts.get('abnormal', 8)):
+            param_name = list(params_info.keys())[i % len(params_info)] if params_info else 'param1'
+
+            test_cases.append({
+                "case_id": f"ABN{case_num:03d}",
+                "title": f"{param_name}无效值",
+                "category": "abnormal",
+                "request": {
+                    "method": http_method,
+                    "url": full_url,
+                    "headers": {"Content-Type": "application/json"},
+                    "params": {param_name: "invalid_value"}
+                },
+                "expected": {
+                    "status_code": 400,
+                    "response": {"message": "参数错误"}
+                }
+            })
+            case_num += 1
+
+        return test_cases
+
     def generate(self, api_data: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """生成测试用例
+        """生成测试用例（每个接口只调用一次LLM）
 
         Args:
             api_data: 清洗后的 API 数据字典
 
         Returns:
-            测试用例列表（每个类别8-10个）
+            测试用例列表
         """
         # 分析API参数数量，动态调整用例数量
-        request_params = api_data.get('request_parameters', [])
         param_count = self._count_api_params(api_data)
-
-        # 根据参数数量调整用例数量（最少每类8个，最多每类12个）
         base_count = max(8, min(12, param_count // 2 + 4))
 
-        # 按类别分别生成，确保每类有足够的用例
-        category_counts = {
-            'equivalence': base_count,   # 等价类
-            'boundary': base_count,      # 边界值
-            'normal': base_count - 2,    # 正常流略少
-            'abnormal': base_count,      # 异常流
+        # 各类别用例数量
+        counts = {
+            'equivalence': base_count,
+            'boundary': base_count,
+            'normal': base_count - 2,
+            'abnormal': base_count,
         }
 
-        all_cases = []
-        for category, count in category_counts.items():
-            cases = self._generate_by_category(api_data, category, count)
-            # 重新编号 case_id
-            for i, case in enumerate(cases):
-                case['case_id'] = f"{category[:3].upper()}{i+1:03d}"
-            all_cases.extend(cases)
-            print(f"    -> {category}: 生成了 {len(cases)} 个用例")
+        print(f"  -> 开始生成测试用例（目标: EQU{counts['equivalence']}/BOU{counts['boundary']}/NOR{counts['normal']}/ABN{counts['abnormal']}）")
 
-        # 智能去重：只去除 request.params 完全相同的用例（真正的参数组合重复）
-        seen_params = set()
-        unique_cases = []
+        # 一次调用生成所有用例
+        all_cases = self._generate_all_categories(api_data, counts)
+
+        # 按类别重新编号
+        category_cases = {}
         for case in all_cases:
-            params = case.get('request', {}).get('params', {})
-            # 将 params 转换为可哈希的字符串
-            params_key = json.dumps(params, sort_keys=True, default=str)
-            if params_key not in seen_params:
-                seen_params.add(params_key)
+            cat = case.get('category', 'unknown')
+            if cat not in category_cases:
+                category_cases[cat] = []
+            category_cases[cat].append(case)
+
+        # 重新编号每个类别
+        unique_cases = []
+        for cat in ['equivalence', 'boundary', 'normal', 'abnormal']:
+            cases = category_cases.get(cat, [])
+            for i, case in enumerate(cases):
+                case['case_id'] = f"{cat[:3].upper()}{i+1:03d}"
                 unique_cases.append(case)
 
-        print(f"    -> 去重: {len(all_cases)} -> {len(unique_cases)} 个用例")
-        return unique_cases
+        # 智能去重
+        seen_cases = set()
+        final_cases = []
+        for case in unique_cases:
+            cat = case.get('category', '')
+            params = case.get('request', {}).get('params', {})
+            case_key = f"{cat}:{json.dumps(params, sort_keys=True, default=str)}"
+            if case_key not in seen_cases:
+                seen_cases.add(case_key)
+                final_cases.append(case)
+
+        # 统计各类别数量
+        stats = {}
+        for case in final_cases:
+            cat = case.get('category', 'unknown')
+            stats[cat] = stats.get(cat, 0) + 1
+
+        print(f"  -> 生成完成: EQU:{stats.get('equivalence', 0)}/BOU:{stats.get('boundary', 0)}/NOR:{stats.get('normal', 0)}/ABN:{stats.get('abnormal', 0)}")
+        print(f"  -> 最终用例数: {len(final_cases)}")
+
+        # 保存 API 信息到每个用例（用于响应分析时的状态码断言）
+        for case in final_cases:
+            case['api_info'] = {
+                'tags': api_data.get('tags', []),
+                'category': api_data.get('category', ''),
+                'endpoint_path': api_data.get('endpoint_path', ''),
+            }
+
+        # 补充所有用例的必填参数
+        supplemented_cases = []
+        for case in final_cases:
+            supplemented_case = self._supplement_required_params(case, api_data)
+            supplemented_cases.append(supplemented_case)
+
+        return supplemented_cases
 
     def _fix_case_urls(self, test_cases: List[Dict[str, Any]], api_data: Dict[str, Any]) -> List[Dict[str, Any]]:
         """修复测试用例中的 URL，添加完整路径前缀
@@ -785,14 +1183,15 @@ class ComprehensiveTestGenerator:
                                 field_type = field_schema.get('type', 'any')
                                 field_enum = field_schema.get('enum', [])
                                 field_example = field_schema.get('example', '')
-                                required = '必填' if field_name in schema.get('required', []) else '可选'
+                                required = field_name in schema.get('required', []) or field_schema.get('required', False)
+                                required_str = '必填' if required else '可选'
                                 if field_enum:
                                     enum_examples = ', '.join(str(e) for e in field_enum)
-                                    all_params.append(f"      - {field_name} ({field_type}, 可选值: [{enum_examples}], {required}) - {field_desc}")
+                                    all_params.append(f"      - {field_name} ({field_type}, 可选值: [{enum_examples}], {required_str}) - {field_desc}")
                                     if field_example:
                                         all_params.append(f"        示例值: {field_example}")
                                 else:
-                                    all_params.append(f"      - {field_name} ({field_type}, {required}) - {field_desc}")
+                                    all_params.append(f"      - {field_name} ({field_type}, {required_str}) - {field_desc}")
                                     if field_example:
                                         all_params.append(f"        示例值: {field_example}")
                     # 情况3: 普通参数
@@ -827,16 +1226,16 @@ class ComprehensiveTestGenerator:
             response_hint = """
 ## 响应结构信息
 这是一个查询单个对象（或工作日历）的接口，data 返回对象结构：
-- data 是对象，包含技师信息和工作时间安排
+- data 是对象
 - 不要臆测字段名，使用通用验证规则
 
 ## 响应验证规则（必须严格遵守）
-- success 时：status_code=200, response.code=0
-- response.data 是对象，使用以下验证方式：
+- success 时：status_code=200（不要预设 response.code）
+- response.data 是对象，使用通用验证：
   * data 本身用 "exists"
-  * data 中的数字字段用 ">0"
+  * data 中的数字用 ">0"
   * data 中的数组用 "array_length>=0"
-- **绝对禁止**在 expected 中臆测字段名（如 total, list, items, availability_list 等）
+- **绝对禁止**臆测字段名
 """
         else:
             # 列表查询接口
@@ -845,11 +1244,10 @@ class ComprehensiveTestGenerator:
 这是一个列表查询接口：
 - 返回 data 包含列表数据
 ## 响应验证规则（必须严格遵守）
-- success 时：status_code=200, response.code=0
-- response.data 使用以下验证方式：
-  * 列表字段用 "array_length>=1" 或 "array_length>=0"
-  * 不要臆测具体字段名
-- **绝对禁止**臆测不存在的字段名
+- success 时：status_code=200（不要预设 response.code）
+- response.data 使用通用验证：
+  * 列表用 "array_length>=1" 或 "array_length>=0"
+- **绝对禁止**臆测字段名
 """
 
         return f"""

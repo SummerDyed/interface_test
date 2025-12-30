@@ -217,35 +217,59 @@ def execute_full_pipeline(config, llm_client, skip_nodes: list):
         llm_client: LLM 客户端实例
         skip_nodes: 需要跳过的节点列表
     """
+    from src.logger import get_logger, reset_logger
+    reset_logger()  # 重置日志实例，创建新的日志文件
+    logger = get_logger()
+
     print("开始执行完整测试流程")
+    logger.log_phase("初始化", "开始执行完整测试流程")
 
     # 节点1-2: 数据清洗 + 质量门禁
     if 'data_cleaner' not in skip_nodes:
         print("执行数据清洗...")
+        logger.log_phase("数据清洗", "开始数据清洗阶段")
         from src.nodes.data_cleaner import DataCleaner
         cleaned_data = DataCleaner(config, llm_client).run()
+        logger.log_data_operation(
+            operation="write",
+            data_type="cleaned_data",
+            count=len(cleaned_data) if cleaned_data else 0,
+            details={"output_count": len(cleaned_data) if cleaned_data else 0}
+        )
     else:
         print("跳过数据清洗")
+        logger.log_phase("数据清洗", "跳过数据清洗阶段")
         cleaned_data = None
 
     if 'quality_gate' not in skip_nodes and cleaned_data is not None:
         print("执行质量门禁检查...")
+        logger.log_phase("质量门禁", "开始数据清洗质量门禁检查")
         from src.nodes.quality_gate import QualityGate
         if not QualityGate(config, llm_client).check(cleaned_data):
             print("错误: 数据清洗质量门禁未通过")
+            logger.log_error("质量门禁", "数据清洗质量门禁未通过")
             sys.exit(1)
+        logger.log_phase("质量门禁", "数据清洗质量门禁通过")
 
     # 节点3: 测试用例生成（综合生成器，自动去重）
     if 'test_generator' not in skip_nodes:
         print("执行测试用例生成（综合生成器）...")
+        logger.log_phase("测试用例生成", "开始生成测试用例")
         from src.nodes.test_generator import TestGenerator
         test_cases_result = TestGenerator(config, llm_client).run(cleaned_data or [])
         # test_cases_result 是 {'test_cases': [...], 'source_file': 'xxx', 'result_files': ['cases_a.json', 'cases_b.json']}
         test_cases = test_cases_result.get('test_cases', [])
         test_source_file = test_cases_result.get('source_file', '')
         test_result_files = test_cases_result.get('result_files', [])
+        logger.log_data_operation(
+            operation="write",
+            data_type="test_cases",
+            count=len(test_cases),
+            details={"result_files": test_result_files}
+        )
     else:
         print("跳过测试用例生成")
+        logger.log_phase("测试用例生成", "跳过测试用例生成阶段")
         test_cases = []
         test_source_file = ''
         test_result_files = []
@@ -253,27 +277,52 @@ def execute_full_pipeline(config, llm_client, skip_nodes: list):
     # 节点3.5: 测试用例质量门禁
     if 'case_quality_gate' not in skip_nodes and test_cases is not None:
         print("执行测试用例质量门禁检查...")
+        logger.log_phase("测试用例质量门禁", "开始测试用例质量门禁检查")
         from src.nodes.quality_gate import QualityGate
         if not QualityGate(config, llm_client).check_test_cases(test_cases):
             print("错误: 测试用例质量门禁未通过")
+            logger.log_error("质量门禁", "测试用例质量门禁未通过")
             sys.exit(1)
+        logger.log_phase("测试用例质量门禁", "测试用例质量门禁通过")
 
     # 节点4: 测试执行
     if 'test_executor' not in skip_nodes:
         print("执行测试用例...")
+        logger.log_phase("测试执行", "开始执行测试用例")
         from src.nodes.test_executor import TestExecutor
         # 传递 result_files 以便为每个用例文件生成对应的结果文件
         results = TestExecutor(config, llm_client).run(test_cases or [], test_source_file, test_result_files)
+
+        # 记录测试结果统计
+        if results and isinstance(results, dict) and 'results' in results:
+            test_results = results['results']
+            total = len(test_results)
+            passed = sum(1 for r in test_results if r.get('passed', False))
+            failed = total - passed
+            pass_rate = passed / total if total > 0 else 0
+            logger.log_test_result(
+                test_file=test_source_file or "combined",
+                total=total,
+                passed=passed,
+                failed=failed,
+                pass_rate=pass_rate
+            )
     else:
         print("跳过测试执行")
+        logger.log_phase("测试执行", "跳过测试执行阶段")
         results = None
 
     # 节点5: 报告生成
     print("生成测试报告...")
+    logger.log_phase("报告生成", "开始生成测试报告")
     from src.nodes.report_generator import ReportGenerator
-    ReportGenerator().run(results or [])
+    # 从配置中获取默认 token 用于报告展示
+    default_token = config.auth_config.get('default_token') if hasattr(config, 'auth_config') else None
+    ReportGenerator(default_token=default_token).run(results or [])
 
     print("测试流程执行完成")
+    logger.log_phase("完成", "测试流程执行完成")
+    logger.log_summary()
 
 
 def execute_from_cleaned_data(cleaned_data, config, llm_client, skip_nodes: list, source_file: str = ''):
@@ -328,7 +377,9 @@ def execute_from_cleaned_data(cleaned_data, config, llm_client, skip_nodes: list
     if 'report_generator' not in skip_nodes:
         print("生成测试报告...")
         from src.nodes.report_generator import ReportGenerator
-        ReportGenerator().run(results or [])
+        # 从配置中获取默认 token 用于报告展示
+        default_token = config.auth_config.get('default_token') if hasattr(config, 'auth_config') else None
+        ReportGenerator(default_token=default_token).run(results or [])
 
     print("测试流程执行完成")
 
@@ -357,7 +408,9 @@ def execute_from_test_cases(test_cases, config, llm_client, skip_nodes: list, te
     if 'report_generator' not in skip_nodes:
         print("生成测试报告...")
         from src.nodes.report_generator import ReportGenerator
-        ReportGenerator().run(results or [])
+        # 从配置中获取默认 token 用于报告展示
+        default_token = config.auth_config.get('default_token') if hasattr(config, 'auth_config') else None
+        ReportGenerator(default_token=default_token).run(results or [])
 
     print("测试流程执行完成")
 
@@ -425,7 +478,9 @@ def generate_report(results, config, output_dir: str):
         output_dir: 输出目录
     """
     from src.nodes.report_generator import ReportGenerator
-    ReportGenerator().run(results or [])
+    # 从配置中获取默认 token 用于报告展示
+    default_token = config.auth_config.get('default_token') if hasattr(config, 'auth_config') else None
+    ReportGenerator(default_token=default_token).run(results or [])
 
 
 def handle_scheduler(args):

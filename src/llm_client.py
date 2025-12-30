@@ -9,6 +9,21 @@ import re
 from typing import Any, Dict, List, Optional
 import requests
 
+# 日志记录器
+_logger = None
+
+
+def _get_logger():
+    """获取日志记录器"""
+    global _logger
+    if _logger is None:
+        try:
+            from src.logger import get_logger
+            _logger = get_logger()
+        except ImportError:
+            _logger = None
+    return _logger
+
 
 class LLMClient:
     """LLM 客户端
@@ -77,7 +92,8 @@ class LLMClient:
         temperature: float = 0.7,
         max_tokens: int = None,
         soft_limit: bool = None,
-        limit_type: str = "default"
+        limit_type: str = "default",
+        phase: str = "default"
     ) -> str:
         """发送聊天请求
 
@@ -87,11 +103,22 @@ class LLMClient:
             max_tokens: 最大生成token数（仅硬限制模式生效）
             soft_limit: True=软限制(提示词引导，不截断)，False=硬限制(API截断)，默认使用配置
             limit_type: 场景类型，用于获取对应的 token 限制（quality_check/data_clean/test_generate/response_analyze/data_enhance/default）
+            phase: 调用阶段名称（用于日志记录）
 
         Returns:
             模型返回的文本内容
         """
         import requests
+
+        # 记录请求日志
+        logger = _get_logger()
+        if logger:
+            logger.log_llm_request(
+                phase=phase,
+                messages=messages,
+                model=self.model,
+                temperature=temperature,
+            )
 
         # 决定使用软限制还是硬限制
         use_soft_limit = soft_limit if soft_limit is not None else self.soft_limit
@@ -118,35 +145,67 @@ class LLMClient:
         if self.no_cache and self.provider == 'minimax':
             payload["audit_check"] = False
 
-        response = requests.post(
-            self.base_url,
-            headers=headers,
-            json=payload,
-            timeout=120
-        )
-        response.raise_for_status()
+        try:
+            response = requests.post(
+                self.base_url,
+                headers=headers,
+                json=payload,
+                timeout=120
+            )
+            response.raise_for_status()
 
-        result = response.json()["choices"][0]["message"]["content"]
+            result = response.json()
+            content = result["choices"][0]["message"]["content"]
 
-        # 软限制模式：检查输出长度（如果需要可以添加警告日志）
-        if use_soft_limit:
-            # 估算token数（约4字符=1token），仅用于监控
-            estimated_tokens = len(result) // 4
-            if estimated_tokens > self.max_output_tokens:
-                import warnings
-                warnings.warn(
-                    f"输出长度({estimated_tokens} tokens)超过建议限制({self.max_output_tokens})，"
-                    f"建议优化提示词以缩短响应。"
+            # 提取token使用量
+            usage = result.get("usage", {})
+            prompt_tokens = usage.get("prompt_tokens", 0)
+            completion_tokens = usage.get("completion_tokens", 0)
+            total_tokens = usage.get("total_tokens", 0)
+
+            # 记录响应日志（包含token计量）
+            if logger:
+                logger.log_llm_response(
+                    phase=phase,
+                    response_length=len(content),
+                    has_error=False,
+                    truncated_content=content[:200] if content else None,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
                 )
 
-        return result
+            # 软限制模式：检查输出长度（如果需要可以添加警告日志）
+            if use_soft_limit:
+                # 估算token数（约4字符=1token），仅用于监控
+                estimated_tokens = len(content) // 4
+                if estimated_tokens > self.max_output_tokens:
+                    import warnings
+                    warnings.warn(
+                        f"输出长度({estimated_tokens} tokens)超过建议限制({self.max_output_tokens})，"
+                        f"建议优化提示词以缩短响应。"
+                    )
+
+            return content
+
+        except Exception as e:
+            # 记录错误日志
+            if logger:
+                logger.log_llm_response(
+                    phase=phase,
+                    response_length=0,
+                    has_error=True,
+                    error_message=str(e),
+                )
+            raise
 
     def structured_output(
         self,
         system_prompt: str,
         user_prompt: str,
         output_format: str = "json",
-        limit_type: str = "default"
+        limit_type: str = "default",
+        phase: str = "default"
     ) -> Dict[str, Any]:
         """获取结构化 JSON 输出
 
@@ -155,6 +214,7 @@ class LLMClient:
             user_prompt: 用户提示词
             output_format: 输出格式说明
             limit_type: 场景类型，用于获取对应的 token 限制
+            phase: 调用阶段名称（用于日志记录）
 
         Returns:
             解析后的 JSON 数据字典
@@ -165,7 +225,7 @@ class LLMClient:
         ]
 
         # 强制使用硬限制，确保返回完整的 JSON
-        content = self.chat(messages, soft_limit=False, limit_type=limit_type)
+        content = self.chat(messages, soft_limit=False, limit_type=limit_type, phase=phase)
 
         # 提取 JSON 内容
         content = self._extract_json(content)

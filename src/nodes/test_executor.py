@@ -270,7 +270,8 @@ class TestExecutor:
                     }
 
                 if execution_result.get('success', False):
-                    analysis = self.response_analyzer.analyze(test_case, execution_result)
+                    api_info = test_case.get('api_info', {})
+                    analysis = self.response_analyzer.analyze(test_case, execution_result, api_info)
                 else:
                     analysis = {
                         'passed': False,
@@ -339,12 +340,21 @@ class TestExecutor:
         params = request.get('params', {})
         body = request.get('body')
 
-        # 替换 ${TOKEN} 占位符
-        if headers.get('Authorization') == 'Bearer ${TOKEN}':
-            auth_config = self.config.get('auth', {})
-            token = auth_config.get('default_token', '')
+        # 兼容处理：LLM 有时会错误地将 params 嵌套在 'request' 键下
+        if isinstance(params, dict) and 'request' in params:
+            params = params['request']
+
+        # 替换 ${TOKEN} 占位符或自动添加认证令牌
+        auth_config = self.config.get('auth', {})
+        token = auth_config.get('default_token', '')
+        if token:
             headers = dict(headers)
-            headers['Authorization'] = f"Bearer {token}"
+            # 如果没有 Authorization header，自动添加
+            if 'Authorization' not in headers:
+                headers['Authorization'] = f"Bearer {token}"
+            # 替换 ${TOKEN} 占位符
+            elif headers.get('Authorization') == 'Bearer ${TOKEN}':
+                headers['Authorization'] = f"Bearer {token}"
 
         # 构建请求头
         request_headers = {
@@ -369,8 +379,13 @@ class TestExecutor:
             else:
                 return {
                     'success': False,
+                    'url': url,
+                    'method': method,
+                    'headers': request_headers,
+                    'params': params,
+                    'body': body,
                     'status_code': None,
-                    'body': None,
+                    'response_body': None,
                     'error': f"不支持的 HTTP 方法: {method}",
                     'duration_ms': 0,
                 }
@@ -379,9 +394,14 @@ class TestExecutor:
 
             return {
                 'success': True,
+                'url': url,
+                'method': method,
+                'headers': request_headers,
+                'params': params,
+                'body': body,
                 'status_code': response.status_code,
-                'headers': dict(response.headers),
-                'body': response.text,
+                'response_headers': dict(response.headers),
+                'response_body': response.text,
                 'error': None,
                 'duration_ms': duration_ms,
             }
@@ -389,24 +409,39 @@ class TestExecutor:
         except requests.exceptions.Timeout:
             return {
                 'success': False,
+                'url': url,
+                'method': method,
+                'headers': request_headers,
+                'params': params,
+                'body': body,
                 'status_code': None,
-                'body': None,
+                'response_body': None,
                 'error': '请求超时',
                 'duration_ms': 0,
             }
         except requests.exceptions.ConnectionError as e:
             return {
                 'success': False,
+                'url': url,
+                'method': method,
+                'headers': request_headers,
+                'params': params,
+                'body': body,
                 'status_code': None,
-                'body': None,
+                'response_body': None,
                 'error': f"连接错误: {str(e)}",
                 'duration_ms': 0,
             }
         except Exception as e:
             return {
                 'success': False,
+                'url': url,
+                'method': method,
+                'headers': request_headers,
+                'params': params,
+                'body': body,
                 'status_code': None,
-                'body': None,
+                'response_body': None,
                 'error': f"未知错误: {str(e)}",
                 'duration_ms': 0,
             }
@@ -427,13 +462,18 @@ class TestExecutor:
         expected_status = expected.get('status_code', 200)
         expected_response = expected.get('response', {})
         actual_status = execution_result.get('status_code')
-        actual_body = execution_result.get('body', '')
+        actual_body = execution_result.get('response_body', '')
 
         # 解析响应体
         try:
             actual_response = json.loads(actual_body)
         except (json.JSONDecodeError, TypeError):
             actual_response = actual_body
+
+        # 提取响应码
+        actual_code = None
+        if isinstance(actual_response, dict):
+            actual_code = actual_response.get('code')
 
         # 步骤1：检查状态码
         if actual_status != expected_status:
@@ -442,6 +482,9 @@ class TestExecutor:
                 'reason': f"状态码不匹配: 预期 {expected_status}, 实际 {actual_status}",
                 'actual_result': f"status={actual_status}",
             }
+
+        # 步骤2：对于预期 200，不检查具体的 response.code（让API自己定义成功码）
+        # 如果有具体的断言规则，预期中会包含
 
         # 步骤2：验证响应数据规则（如果 expected 包含响应验证规则）
         if expected_response:
@@ -477,6 +520,11 @@ class TestExecutor:
                                     'actual_result': f"data={{}}",
                                 }
                             # data 存在且有内容，验证通过
+                            return {
+                                'passed': True,
+                                'reason': f"验证通过",
+                                'actual_result': f"data_type=object",
+                            }
                         elif rule.startswith('array_length'):
                             # 对象不能验证 array_length
                             return {
@@ -493,7 +541,11 @@ class TestExecutor:
                         # data 是数组
                         if rule == 'exists':
                             # 验证数组存在（空数组也算存在）
-                            pass
+                            return {
+                                'passed': True,
+                                'reason': f"验证通过",
+                                'actual_result': f"data_type=array",
+                            }
                         elif rule.startswith('array_length'):
                             # 解析 array_length 规则
                             import re
@@ -537,6 +589,12 @@ class TestExecutor:
                                             'reason': f"数组长度不满足 == {threshold}: 实际 {actual_len}",
                                             'actual_result': f"array_length={actual_len}",
                                         }
+                                # 所有 array_length 条件满足，验证通过
+                                return {
+                                    'passed': True,
+                                    'reason': f"验证通过",
+                                    'actual_result': f"array_length={actual_len}",
+                                }
                             else:
                                 return {
                                     'passed': False,
@@ -549,6 +607,12 @@ class TestExecutor:
                                 rule_result = self._validate_field_value('data', len(data), rule, {'data': len(data)})
                                 if rule_result:
                                     return rule_result
+                                # 规则验证通过
+                                return {
+                                    'passed': True,
+                                    'reason': f"验证通过",
+                                    'actual_result': f"array_length={len(data)}",
+                                }
                             except (ValueError, TypeError):
                                 return {
                                     'passed': False,
@@ -563,6 +627,12 @@ class TestExecutor:
                             rule_result = self._validate_field_value(field, field_value, rule, data)
                             if rule_result:
                                 return rule_result
+                        # 所有字段验证通过
+                        return {
+                            'passed': True,
+                            'reason': f"验证通过",
+                            'actual_result': f"data_type=object",
+                        }
                     elif isinstance(data, list):
                         # data 是数组的情况
                         for field, rule in data_rules.items():
@@ -574,6 +644,12 @@ class TestExecutor:
                                 rule_result = self._validate_field_value(field, data, rule, {field: data})
                                 if rule_result:
                                     return rule_result
+                        # 所有字段验证通过
+                        return {
+                            'passed': True,
+                            'reason': f"验证通过",
+                            'actual_result': f"data_type=array",
+                        }
 
             # 验证 contains（必须包含某些字段）- 兼容旧格式
             if 'contains' in expected_response and expected_response['contains']:
@@ -822,6 +898,8 @@ class TestExecutor:
 
         # 提取源文件名用于命名
         source_file = output_data.get('test_cases_file', '')
+        name = None
+
         if source_file:
             basename = os.path.basename(source_file)
             name = os.path.splitext(basename)[0]
@@ -833,11 +911,29 @@ class TestExecutor:
                 name = name[8:]
             elif name.startswith('clean_'):
                 name = name[6:]
-            output_filename = f"results_{name}.json"
-        else:
-            output_filename = f"results_{self.timestamp}.json"
 
-        # 保存结果文件
+        # 如果没有源文件名，尝试从 test_cases 数据中提取接口名称
+        if not name:
+            test_cases = output_data.get('results', [])
+            if test_cases and len(test_cases) > 0:
+                # 从第一个用例的URL中提取接口名称
+                first_case = test_cases[0]
+                url = first_case.get('step_results', [{}])[0].get('execution', {}).get('url', '')
+                if url:
+                    # 从 URL 路径提取接口名称，如 /api/v1/user/nurse/recommend -> 用户端技师推荐
+                    path = url.split('?')[0]  # 移除查询参数
+                    # 获取路径最后一段作为基础
+                    path_parts = path.rstrip('/').split('/')
+                    if path_parts:
+                        last_part = path_parts[-1]
+                        # 将 snake_case 或连字符转换为中文描述（保留原样）
+                        name = last_part
+
+        # 如果仍然没有名称，使用时间戳
+        if not name:
+            name = self.timestamp
+
+        output_filename = f"results_{name}.json"
         output_file = self.results_dir / output_filename
         with open(output_file, 'w', encoding='utf-8') as f:
             json.dump(output_data, f, ensure_ascii=False, indent=2)

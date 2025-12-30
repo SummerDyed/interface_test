@@ -167,7 +167,8 @@ class QualityGate:
             self.data_quality_prompt,
             user_prompt,
             "包含质量评分和详细维度评分的JSON",
-            limit_type='quality_check'
+            limit_type='quality_check',
+            phase="数据清洗质量评估"
         )
         return result
 
@@ -363,8 +364,12 @@ class QualityGate:
         issues = quality_result.get('issues', [])
         recommendations = quality_result.get('recommendations', [])
 
-        print(f"发现问题: {', '.join(issues) if issues else '无'}")
-        print(f"改进建议: {', '.join(recommendations) if recommendations else '无'}")
+        # 确保 issues 和 recommendations 是字符串列表
+        issues_str = [str(i) if not isinstance(i, str) else i for i in issues]
+        recs_str = [str(r) if not isinstance(r, str) else r for r in recommendations]
+
+        print(f"发现问题: {', '.join(issues_str) if issues_str else '无'}")
+        print(f"改进建议: {', '.join(recs_str) if recs_str else '无'}")
         print(f"触发增强重试 ({retry_count + 2}/{self.max_retry})...")
 
         # 第一步：使用配置补充缺失的状态码
@@ -429,7 +434,7 @@ class QualityGate:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt}
             ]
-            raw_response = self.llm_client.chat(messages, temperature=0.3, limit_type='data_enhance')
+            raw_response = self.llm_client.chat(messages, temperature=0.3, limit_type='data_enhance', phase="数据增强")
 
             # 提取JSON
             extracted = self.llm_client._extract_json(raw_response)
@@ -564,7 +569,8 @@ class QualityGate:
                 self.case_quality_prompt,
                 user_prompt,
                 "包含质量评分、维度评分、问题和改进建议的JSON",
-                limit_type='quality_check'
+                limit_type='quality_check',
+                phase="测试用例质量评估"
             )
 
             # 验证 LLM 返回的结果是否有效
