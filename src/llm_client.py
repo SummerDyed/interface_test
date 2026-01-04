@@ -150,7 +150,8 @@ class LLMClient:
                 self.base_url,
                 headers=headers,
                 json=payload,
-                timeout=120
+                timeout=120,
+                proxies={'http': None, 'https': None}  # 禁用代理
             )
             response.raise_for_status()
 

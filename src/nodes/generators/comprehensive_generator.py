@@ -571,6 +571,11 @@ params 必须包含 API 文档中的全部参数：
         """补充测试用例的必填参数
 
         如果测试用例缺少必填参数，使用API文档中的示例值补充。
+        仅从API文档的request_parameters中提取参数，不再从响应结构中提取。
+
+        重要：对于异常流(ABN)测试用例，不再自动补充参数！
+        ABN用例的目的是测试参数异常场景（缺失、类型错误、无效值），
+        如果补充了参数就失去了测试意义。
 
         Args:
             case: 测试用例
@@ -587,7 +592,15 @@ params 必须包含 API 文档中的全部参数：
         case['request'] = case['request'].copy()
         params = case['request'].get('params', {})
 
-        # 获取必填参数
+        # 检查是否为异常流测试用例
+        category = case.get('category', '')
+
+        # ABN用例不补充参数，保持测试异常场景的纯粹性
+        if category == 'abnormal':
+            # ABN用例保留原始params（可能缺失某些参数或包含无效值）
+            return case
+
+        # 对于EQU/BOU/NOR用例，补充API文档中定义的必填参数
         request_params = api_data.get('request_parameters', [])
         params_info = self._extract_params_for_templates(request_params)
         required_params = self._get_required_params_with_examples(params_info)
@@ -601,7 +614,7 @@ params 必须包含 API 文档中的全部参数：
 
         if supplemented:
             case['request']['params'] = params
-            case['description'] = case.get('description', '') + ' [已补充必填参数]'
+            case['description'] = case.get('description', '') + ' [已补充参数]'
 
         return case
 
@@ -627,66 +640,143 @@ params 必须包含 API 文档中的全部参数：
         params_info = self._extract_params_for_templates(request_params)
         param_names = list(params_info.keys())
 
-        if not param_names:
-            param_names = ['param1', 'param2', 'param3', 'param4', 'param5']
+        # 检测是否为无参API（关键判断）
+        # 优先使用 extract_params_for_templates 的结果
+        has_request_params = len(params_info) > 0
 
-        params_list = ", ".join(param_names)
+        # 如果没有请求参数，这才是真正的无参API
+        if not has_request_params:
+            # 无参API：只生成基本查询和认证异常用例
+            params_list = "（此接口无请求参数）"
+        else:
+            params_list = ", ".join(param_names)
         client = LLMClient(self.config)
         endpoint_path = api_data.get('endpoint_path', 'unknown')
 
         # ========== 第一批：等价类 + 边界值 ==========
         # 构建输出格式字符串（避免嵌套 f-string 语法错误）
-        batch1_stats = f'"equivalence": {counts.get("equivalence", 8)}, "boundary": {counts.get("boundary", 8)}'
-        batch1_prompt = f"""{user_prompt}
+        batch1_stats = f'"equivalence": {min(counts.get("equivalence", 5), 5)}, "boundary": {counts.get("boundary", 8)}'
 
-# 任务：生成等价类和边界值测试用例（共 {counts.get('equivalence', 8) + counts.get('boundary', 8)} 个）
+        # 根据是否有请求参数选择不同的提示词
+        if has_request_params:
+            batch1_prompt = f"""{user_prompt}
+
+# 任务：生成等价类和边界值测试用例
 
 ## API参数列表
 {params_list}
 
-## 等价类用例要求 ({counts.get('equivalence', 8)} 个)
-每个用例测试一个参数的有效值，确保覆盖所有参数。
-标题格式: "[参数名]使用[具体有效值]"
-示例: "nurseId使用有效值123"
+## 核心要求
+**必须为每个参数生成对应的测试用例**，不要遗漏任何一个参数。
 
-## 边界值用例要求 ({counts.get('boundary', 8)} 个)
-每个用例测试一个参数的边界值：
-- 数值参数: 0, -1
-- 字符串/日期: ""
-标题格式: "[参数名]设为[边界值]"
-示例: "startDate设为空字符串"
+## 等价类用例设计
+1. **有效等价类（1个）**：所有参数使用有效值，params包含所有参数。
+   - 标题: "所有参数使用有效值"
+
+2. **无效等价类（每个参数1个）**：仅改变1个参数为无效值，其他参数保持有效值。
+   - 无效值类型：空字符串、超范围数值、非法类型、超长字符串
+   - 标题: "[参数名]设置为[具体值]"
+
+3. **超长字符串测试（字符串类型参数1个）**：使用2000字符超长字符串测试
+   - 标题: "[参数名]设置为超长字符串"
+
+## 边界值用例设计（每个参数1个）
+根据参数类型选择边界值：
+- 枚举类型：使用枚举值
+- 数值类型：使用0、1等边界值
+- 字符串类型：使用空字符串
+- 标题: "[参数名]设置为[具体值]"
+
+## 重要规则
+1. **每个用例的params必须包含所有参数**
+2. **无效/边界测试只改变目标参数的值，其他参数保持有效值**
+3. **必须为每个参数生成至少1个等价类用例和1个边界值用例**
+4. **字符串类型参数需额外测试超长字符串**
 
 ## 输出格式
 {{"test_cases": [所有用例], "statistics": {{{batch1_stats}}}}}
 
-每个用例必须包含：case_id(EQU001开始), title, category, request(method/url/params), expected(status_code/response)
+只返回JSON。"""
+        else:
+            # 无参API：只生成基本查询用例
+            batch1_prompt = f"""{user_prompt}
+
+# 任务：生成无参查询接口的测试用例
+
+## 重要说明
+这是一个无参查询接口，API没有定义任何请求参数。
+**所有测试用例的 params 必须使用空对象 {{}}**
+
+## 等价类用例要求 (1个)
+- 测试API基本查询功能
+- params使用空对象 {{}}
+- 标题格式: "基本查询"
+
+## 边界值用例要求 (0个)
+无参接口无需边界值测试（无可测试参数）
+
+## 输出格式
+{{"test_cases": [所有用例], "statistics": {{"equivalence": 1, "boundary": 0}}}}
+
+每个用例必须包含：case_id(EQU001或BOU001), title, category, request(method/url/params), expected(status_code/response)
 
 只返回JSON。"""
 
         # ========== 第二批：正常流 + 异常流 ==========
-        batch2_stats = f'"normal": {counts.get("normal", 6)}, "abnormal": {counts.get("abnormal", 8)}'
-        batch2_prompt = f"""{user_prompt}
+        batch2_stats = f'"normal": {min(counts.get("normal", 2), 2)}, "abnormal": {counts.get("abnormal", 8)}'
 
-# 任务：生成正常流和异常流测试用例（共 {counts.get('normal', 6) + counts.get('abnormal', 8)} 个）
+        # 根据是否有请求参数选择不同的提示词
+        if has_request_params:
+            batch2_prompt = f"""{user_prompt}
+
+# 任务：生成正常流和异常流测试用例（共 {min(counts.get("normal", 2), 2) + counts.get("abnormal", 8)} 个）
 
 ## API参数列表
 {params_list}
 
-## 正常流用例要求 ({counts.get('normal', 6)} 个)
+## 正常流用例要求
 所有必填参数使用有效值，测试API正常功能。
-标题格式: "正常使用" 或 "[参数名]正常查询"
+标题格式: "使用所有必填参数"
+Expected: status_code=200, response.data 存在即可
 
-## 异常流用例要求 ({counts.get('abnormal', 8)} 个)
-每个用例测试一个参数的异常情况：
-- 必填参数缺失: 省略该参数（不要传null）
-- 类型错误: 传字符串给数值参数
-- 无效值: 传特殊值如 "invalid", "test"
-标题格式: "[参数名]缺失" 或 "[参数名]类型错误" 或 "[参数名]无效值"
+## 异常流用例要求
+- 必填参数缺失: 省略该参数（不要传null），标题"[参数名]缺失"
+- 类型错误: 数值参数传入非数字类型，标题"[参数名]设置为非数字类型"
 
 ## 输出格式
 {{"test_cases": [所有用例], "statistics": {{{batch2_stats}}}}}
 
-每个用例必须包含：case_id(NOR001/ABN001开始), title, category, request(不包含不需要的参数), expected
+每个用例必须包含：case_id(NOR001/ABN001开始), title, category, request(只包含需要的参数), expected
+
+只返回JSON。"""
+        else:
+            # 无参API：只生成认证异常用例
+            batch2_prompt = f"""{user_prompt}
+
+# 任务：生成无参查询接口的正常流和异常流用例
+
+## 重要说明
+这是一个无参查询接口，API没有定义任何请求参数。
+**所有测试用例的 params 必须使用空对象 {{}}**
+
+## 正常流用例要求 (1个)
+- 测试API基本查询功能
+- params使用空对象 {{}}
+- 标题格式: "正常使用"
+- Expected: status_code=200, response.data 存在即可
+
+## 异常流用例要求 ({counts.get('abnormal', 8)} 个)
+无参接口无法测试参数异常，但可以测试认证/权限异常：
+- 认证异常: token无效
+- 认证异常: token过期
+- Header异常: 缺少必要Header
+
+标题格式: "认证异常 - token无效", "认证异常 - token过期"
+
+## 输出格式
+{{"test_cases": [所有用例], "statistics": {{"normal": 1, "abnormal": {counts.get('abnormal', 8)}}}}}
+
+每个用例必须包含：case_id(NOR001/ABN001开始), title, category, request(method/url/params), expected
 
 只返回JSON。"""
 
@@ -752,7 +842,10 @@ params 必须包含 API 文档中的全部参数：
         counts: Dict[str, int],
         categories: list
     ) -> List[Dict[str, Any]]:
-        """备用生成：只生成指定类别"""
+        """备用生成：只生成指定类别
+
+        对于无参API，正确生成空params的用例。
+        """
         endpoint_path = api_data.get('endpoint_path', '')
         http_method = api_data.get('http_method', '').upper()
         request_params = api_data.get('request_parameters', {})
@@ -771,10 +864,46 @@ params 必须包含 API 文档中的全部参数：
         for pn, pv in path_params.items():
             full_url = full_url.replace(f'{{{pn}}}', str(pv))
 
+        # 检测是否为无参API
+        has_request_params = len(params_info) > 0
+
         test_cases = []
         case_num = {'equivalence': 1, 'boundary': 1, 'normal': 1, 'abnormal': 1}
 
         for cat in categories:
+            # 无参API的特殊处理
+            if not has_request_params:
+                if cat == 'equivalence':
+                    test_cases.append({
+                        "case_id": f"EQU{case_num['equivalence']:03d}",
+                        "title": "基本查询",
+                        "category": "equivalence",
+                        "request": {"method": http_method, "url": full_url, "headers": {"Content-Type": "application/json"}, "params": {}},
+                        "expected": {"status_code": 200, "response": {"data": "exists"}}
+                    })
+                    case_num['equivalence'] += 1
+                elif cat == 'normal':
+                    test_cases.append({
+                        "case_id": f"NOR{case_num['normal']:03d}",
+                        "title": "正常使用",
+                        "category": "normal",
+                        "request": {"method": http_method, "url": full_url, "headers": {"Content-Type": "application/json"}, "params": {}},
+                        "expected": {"status_code": 200, "response": {"data": "exists"}}
+                    })
+                    case_num['normal'] += 1
+                elif cat == 'abnormal':
+                    test_cases.append({
+                        "case_id": f"ABN{case_num['abnormal']:03d}",
+                        "title": "认证异常 - token无效",
+                        "category": "abnormal",
+                        "request": {"method": http_method, "url": full_url, "headers": {"Content-Type": "application/json", "Authorization": "Bearer invalid_token"}, "params": {}},
+                        "expected": {"status_code": 401, "response": {"message": "exists"}}
+                    })
+                    case_num['abnormal'] += 1
+                # 无参API不生成边界值用例
+                continue
+
+            # 有参API的生成逻辑
             for i in range(counts.get(cat, 6)):
                 param_name = list(params_info.keys())[i % len(params_info)] if params_info else 'param1'
                 param_info = params_info.get(param_name, {})
@@ -829,7 +958,11 @@ params 必须包含 API 文档中的全部参数：
         api_data: Dict[str, Any],
         counts: Dict[str, int]
     ) -> List[Dict[str, Any]]:
-        """备用生成方法：基于规则生成简单用例"""
+        """备用生成方法：基于规则生成完整用例
+
+        对于有请求参数的API，生成更完整的测试用例覆盖所有参数。
+        对于无参API，只生成基本查询和认证异常用例。
+        """
         endpoint_path = api_data.get('endpoint_path', '')
         http_method = api_data.get('http_method', '').upper()
         request_params = api_data.get('request_parameters', {})
@@ -860,21 +993,21 @@ params 必须包含 API 文档中的全部参数：
         for pn, pv in path_params.items():
             full_url = full_url.replace(f'{{{pn}}}', str(pv))
 
-        # 生成等价类
-        for i in range(counts.get('equivalence', 8)):
-            param_name = list(params_info.keys())[i % len(params_info)] if params_info else 'param1'
-            param_info = params_info.get(param_name, {})
-            value = param_info.get('enum_values', [1, 2, 3])[0] if param_info.get('enum_values') else 123
+        # 检测是否为无参API
+        has_request_params = len(params_info) > 0
 
+        if not has_request_params:
+            # 无参API：只生成基本查询和认证异常
+            # 等价类 - 基本查询
             test_cases.append({
                 "case_id": f"EQU{case_num:03d}",
-                "title": f"{param_name}使用有效值",
+                "title": "基本查询",
                 "category": "equivalence",
                 "request": {
                     "method": http_method,
                     "url": full_url,
                     "headers": {"Content-Type": "application/json"},
-                    "params": {param_name: value}
+                    "params": {}
                 },
                 "expected": {
                     "status_code": 200,
@@ -883,45 +1016,16 @@ params 必须包含 API 文档中的全部参数：
             })
             case_num += 1
 
-        # 生成边界值
-        for i in range(counts.get('boundary', 8)):
-            param_name = list(params_info.keys())[i % len(params_info)] if params_info else 'param1'
-            param_info = params_info.get(param_name, {})
-            ptype = param_info.get('type', 'string')
-
-            if ptype in ['integer', 'number']:
-                value = 0 if i % 2 == 0 else -1
-            else:
-                value = ""
-
-            test_cases.append({
-                "case_id": f"BOU{case_num:03d}",
-                "title": f"{param_name}设为边界值",
-                "category": "boundary",
-                "request": {
-                    "method": http_method,
-                    "url": full_url,
-                    "headers": {"Content-Type": "application/json"},
-                    "params": {param_name: value}
-                },
-                "expected": {
-                    "status_code": 200,
-                    "response": {"data": "exists"}
-                }
-            })
-            case_num += 1
-
-        # 生成正常流
-        for i in range(counts.get('normal', 6)):
+            # 正常流
             test_cases.append({
                 "case_id": f"NOR{case_num:03d}",
-                "title": "正常使用所有参数",
+                "title": "正常使用",
                 "category": "normal",
                 "request": {
                     "method": http_method,
                     "url": full_url,
                     "headers": {"Content-Type": "application/json"},
-                    "params": {pn: pv for pn, pv in list(path_params.items())[:2]}
+                    "params": {}
                 },
                 "expected": {
                     "status_code": 200,
@@ -930,28 +1034,578 @@ params 必须包含 API 文档中的全部参数：
             })
             case_num += 1
 
-        # 生成异常流
-        for i in range(counts.get('abnormal', 8)):
-            param_name = list(params_info.keys())[i % len(params_info)] if params_info else 'param1'
-
+            # 异常流 - 认证异常
             test_cases.append({
                 "case_id": f"ABN{case_num:03d}",
-                "title": f"{param_name}无效值",
+                "title": "认证异常 - token无效",
                 "category": "abnormal",
                 "request": {
                     "method": http_method,
                     "url": full_url,
-                    "headers": {"Content-Type": "application/json"},
-                    "params": {param_name: "invalid_value"}
+                    "headers": {"Content-Type": "application/json", "Authorization": "Bearer invalid_token"},
+                    "params": {}
                 },
                 "expected": {
-                    "status_code": 400,
-                    "response": {"message": "参数错误"}
+                    "status_code": 401,
+                    "response": {"message": "exists"}
                 }
             })
             case_num += 1
 
+            return test_cases
+
+        # 有参API：生成完整的测试用例
+        param_names = list(params_info.keys())
+
+        # ========== 1. 有效等价类（1个）：所有参数使用有效值 ==========
+        # 有效等价类只生成1个用例，一次覆盖所有参数的有效值组合
+        valid_params = {}
+        for param_name, info in params_info.items():
+            enum_values = info.get('enum_values', [])
+            example = info.get('example', '')
+            if enum_values:
+                valid_params[param_name] = enum_values[0]
+            elif example:
+                valid_params[param_name] = example
+            else:
+                # 根据类型生成默认值
+                ptype = info.get('type', 'string')
+                if ptype == 'boolean':
+                    valid_params[param_name] = True
+                elif ptype in ['integer', 'number']:
+                    valid_params[param_name] = 1
+                else:
+                    valid_params[param_name] = "test"
+
+        test_cases.append({
+            "case_id": f"EQU{case_num:03d}",
+            "title": "所有参数使用有效值",
+            "category": "equivalence",
+            "request": {
+                "method": http_method,
+                "url": full_url,
+                "headers": {"Content-Type": "application/json"},
+                "params": valid_params
+            },
+            "expected": {
+                "status_code": 200,
+                "response": {"data": "exists"}
+            }
+        })
+        case_num += 1
+
+        # ========== 2. 无效等价类：每个参数使用无效值 ==========
+        # 无效等价类每个参数单独测试，验证参数校验
+        # 每个用例包含所有参数，只修改目标参数为无效值
+        invalid_values_by_type = {
+            'string': '',                       # 空字符串
+            'integer': -999999,                 # 超大负数
+            'number': -999999.99,               # 浮点负数
+            'boolean': 'invalid',               # 非布尔值
+        }
+        for param_name in param_names:
+            param_info = params_info.get(param_name, {})
+            ptype = param_info.get('type', 'string')
+            invalid_value = invalid_values_by_type.get(ptype, 'invalid_value')
+
+            # 构建包含所有参数的请求，只修改目标参数为无效值
+            test_params = valid_params.copy()
+            test_params[param_name] = invalid_value
+
+            test_cases.append({
+                "case_id": f"EQU{case_num:03d}",
+                "title": f"{param_name}设置为{invalid_value}",
+                "category": "equivalence",
+                "request": {
+                    "method": http_method,
+                    "url": full_url,
+                    "headers": {"Content-Type": "application/json"},
+                    "params": test_params
+                },
+                "expected": {
+                    "status_code": 400,
+                    "response": {"data": "exists"}
+                }
+            })
+            case_num += 1
+
+        # ========== 3. 超长字符串测试 ==========
+        # 字符串类型参数测试超长值（超过正常业务长度）
+        long_string = "a" * 2000  # 2000字符超长字符串
+        for param_name in param_names:
+            param_info = params_info.get(param_name, {})
+            ptype = param_info.get('type', '')
+
+            if ptype == 'string':
+                test_params = valid_params.copy()
+                test_params[param_name] = long_string
+
+                test_cases.append({
+                    "case_id": f"EQU{case_num:03d}",
+                    "title": f"{param_name}设置为超长字符串",
+                    "category": "equivalence",
+                    "request": {
+                        "method": http_method,
+                        "url": full_url,
+                        "headers": {"Content-Type": "application/json"},
+                        "params": test_params
+                    },
+                    "expected": {
+                        "status_code": 400,
+                        "response": {"data": "exists"}
+                    }
+                })
+                case_num += 1
+
+        # ========== 4. 边界值测试 ==========
+        # 根据参数类型设计边界值测试
+        # 每个用例包含所有参数，只修改目标参数的边界值
+        for param_name in param_names:
+            param_info = params_info.get(param_name, {})
+            ptype = param_info.get('type', '')
+            enum_values = param_info.get('enum_values', [])
+
+            if enum_values:
+                # 枚举类型：测试枚举值
+                for enum_val in enum_values[:2]:  # 最多测试前两个枚举值
+                    test_params = valid_params.copy()
+                    test_params[param_name] = enum_val
+
+                    test_cases.append({
+                        "case_id": f"BOU{case_num:03d}",
+                        "title": f"{param_name}设置为{enum_val}",
+                        "category": "boundary",
+                        "request": {
+                            "method": http_method,
+                            "url": full_url,
+                            "headers": {"Content-Type": "application/json"},
+                            "params": test_params
+                        },
+                        "expected": {
+                            "status_code": 200,
+                            "response": {"data": "exists"}
+                        }
+                    })
+                    case_num += 1
+
+            elif ptype in ['integer', 'number']:
+                # 数值类型：测试0、1
+                for value in [0, 1]:
+                    test_params = valid_params.copy()
+                    test_params[param_name] = value
+
+                    test_cases.append({
+                        "case_id": f"BOU{case_num:03d}",
+                        "title": f"{param_name}设置为{value}",
+                        "category": "boundary",
+                        "request": {
+                            "method": http_method,
+                            "url": full_url,
+                            "headers": {"Content-Type": "application/json"},
+                            "params": test_params
+                        },
+                        "expected": {
+                            "status_code": 200,
+                            "response": {"data": "exists"}
+                        }
+                    })
+                    case_num += 1
+
+            elif ptype == 'string':
+                # 字符串类型：测试空字符串
+                test_params = valid_params.copy()
+                test_params[param_name] = ''
+
+                test_cases.append({
+                    "case_id": f"BOU{case_num:03d}",
+                    "title": f"{param_name}设置为空字符串",
+                    "category": "boundary",
+                    "request": {
+                        "method": http_method,
+                        "url": full_url,
+                        "headers": {"Content-Type": "application/json"},
+                        "params": test_params
+                    },
+                    "expected": {
+                        "status_code": 200,
+                        "response": {"data": "exists"}
+                    }
+                })
+                case_num += 1
+
+        # ========== 5. 正常流（1个）：使用所有必填参数 ==========
+        required_params = {}
+        for param_name, info in params_info.items():
+            if info.get('required'):
+                enum_values = info.get('enum_values', [])
+                example = info.get('example', '')
+                if enum_values:
+                    required_params[param_name] = enum_values[0]
+                elif example:
+                    required_params[param_name] = example
+                else:
+                    ptype = info.get('type', 'string')
+                    if ptype == 'boolean':
+                        required_params[param_name] = True
+                    elif ptype in ['integer', 'number']:
+                        required_params[param_name] = 1
+                    else:
+                        required_params[param_name] = "test"
+
+        test_cases.append({
+            "case_id": f"NOR{case_num:03d}",
+            "title": "使用所有必填参数",
+            "category": "normal",
+            "request": {
+                "method": http_method,
+                "url": full_url,
+                "headers": {"Content-Type": "application/json"},
+                "params": required_params
+            },
+            "expected": {
+                "status_code": 200,
+                "response": {"data": "exists"}
+            }
+        })
+        case_num += 1
+
+        # ========== 6. 异常流测试 ==========
+        for param_name in param_names:
+            param_info = params_info.get(param_name, {})
+            ptype = param_info.get('type', '')
+
+            # 类型错误测试
+            if ptype in ['integer', 'number']:
+                test_cases.append({
+                    "case_id": f"ABN{case_num:03d}",
+                    "title": f"{param_name}设置为非数字类型",
+                    "category": "abnormal",
+                    "request": {
+                        "method": http_method,
+                        "url": full_url,
+                        "headers": {"Content-Type": "application/json"},
+                        "params": {param_name: "abc"}
+                    },
+                    "expected": {
+                        "status_code": 400,
+                        "response": {"message": "参数错误"}
+                    }
+                })
+                case_num += 1
+
+            # 必填参数缺失测试
+            if param_info.get('required'):
+                test_cases.append({
+                    "case_id": f"ABN{case_num:03d}",
+                    "title": f"{param_name}缺失",
+                    "category": "abnormal",
+                    "request": {
+                        "method": http_method,
+                        "url": full_url,
+                        "headers": {"Content-Type": "application/json"},
+                        "params": {}  # 缺失该参数
+                    },
+                    "expected": {
+                        "status_code": 400,
+                        "response": {"message": "参数错误"}
+                    }
+                })
+                case_num += 1
+
         return test_cases
+
+    def _supplement_missing_tests(
+        self,
+        test_cases: List[Dict[str, Any]],
+        api_data: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """补充缺失的测试类型
+
+        检查当前用例是否覆盖了所有五种参数测试类型，
+        如果缺少则为所有相关参数生成完整的测试用例。
+
+        五种参数测试类型：
+        1. 空参 (empty) - 必填参数缺失
+        2. 非法参 (illegal) - 无效值测试
+        3. 边界参 (boundary) - 边界值测试
+        4. 超长参 (long_string) - 超长字符串测试
+        5. 错误参 (error) - 类型错误测试
+
+        Args:
+            test_cases: 已生成的测试用例列表
+            api_data: API数据
+
+        Returns:
+            补充后的测试用例列表
+        """
+        request_params = api_data.get('request_parameters', {})
+        params_info = self._extract_params_for_templates(request_params)
+        param_names = list(params_info.keys())
+
+        if not param_names:
+            return test_cases
+
+        # 检测请求类型：body还是params
+        has_body = any(p.get('in') == 'body' for p in request_params) if isinstance(request_params, list) else False
+        request_key = 'body' if has_body else 'params'
+
+        # 统计当前已有的测试类型覆盖情况（按参数名）
+        covered_long_string_params = set()
+        covered_boundary_params = set()
+        covered_type_error_params = set()
+        covered_missing_params = set()
+        covered_illegal_params = set()
+
+        for case in test_cases:
+            title = case.get('title', '')
+            category = case.get('category', '')
+
+            # 提取参数名
+            import re
+            param_match = re.search(r'(\w+)设置为', title) or re.search(r'(\w+)缺失', title) or re.search(r'(\w+)使用', title)
+
+            # 检测超长字符串测试
+            if '超长' in title and param_match:
+                covered_long_string_params.add(param_match.group(1))
+
+            # 检测边界值测试
+            if category == 'boundary' and param_match:
+                covered_boundary_params.add(param_match.group(1))
+
+            # 检测类型错误测试
+            if ('非数字' in title or '类型错误' in title or '非法类型' in title) and param_match:
+                covered_type_error_params.add(param_match.group(1))
+
+            # 检测必填参数缺失测试
+            if ('缺失' in title or '缺少' in title) and param_match:
+                covered_missing_params.add(param_match.group(1))
+
+            # 检测无效值测试（空字符串、超范围数值等）- 属于等价类但不是超长和边界
+            if category == 'equivalence':
+                # 空字符串测试（属于边界值，不是无效等价类）
+                if '空字符串' not in title:
+                    # 超长字符串测试已单独处理
+                    if '超长' not in title and param_match:
+                        covered_illegal_params.add(param_match.group(1))
+
+        # 生成需要补充的用例
+        supplemented_cases = list(test_cases)
+        case_num = len(test_cases) + 1
+
+        endpoint_path = api_data.get('endpoint_path', '')
+        http_method = api_data.get('http_method', '').upper()
+
+        base_url = self.base_url.rstrip('/')
+        config_base_path = self.config.get('llm', {}).get('base_path', '')
+        full_path = config_base_path.rstrip('/') + '/' + endpoint_path.lstrip('/') if config_base_path else endpoint_path
+        full_url = f"{base_url}{full_path}"
+
+        # 替换路径参数
+        for pn in re.findall(r'\{(\w+)\}', endpoint_path):
+            full_url = full_url.replace(f'{{{pn}}}', '123')
+
+        # 构建有效参数值
+        valid_params = {}
+        for param_name, info in params_info.items():
+            enum_values = info.get('enum_values', [])
+            example = info.get('example', '')
+            if enum_values:
+                valid_params[param_name] = enum_values[0]
+            elif example:
+                valid_params[param_name] = example
+            else:
+                ptype = info.get('type', 'string')
+                if ptype == 'boolean':
+                    valid_params[param_name] = True
+                elif ptype in ['integer', 'number']:
+                    valid_params[param_name] = 1
+                else:
+                    valid_params[param_name] = "test"
+
+        long_string = "a" * 2000
+
+        # 为每个字符串类型参数补充超长字符串测试
+        for param_name in param_names:
+            if param_name in covered_long_string_params:
+                continue
+            param_info = params_info.get(param_name, {})
+            if param_info.get('type') == 'string':
+                test_params = valid_params.copy()
+                test_params[param_name] = long_string
+
+                supplemented_cases.append({
+                    "case_id": f"EQU{case_num:03d}",
+                    "title": f"{param_name}设置为超长字符串",
+                    "category": "equivalence",
+                    "request": {
+                        "method": http_method,
+                        "url": full_url,
+                        "headers": {"Content-Type": "application/json"},
+                        request_key: test_params
+                    },
+                    "expected": {
+                        "status_code": 400,
+                        "response": {"data": "exists"}
+                    }
+                })
+                case_num += 1
+
+        # 为每个参数补充边界值测试
+        for param_name in param_names:
+            if param_name in covered_boundary_params:
+                continue
+            param_info = params_info.get(param_name, {})
+            ptype = param_info.get('type', '')
+            enum_values = param_info.get('enum_values', [])
+
+            if enum_values:
+                # 枚举类型：测试枚举值
+                for enum_val in enum_values[:2]:
+                    test_params = valid_params.copy()
+                    test_params[param_name] = enum_val
+
+                    supplemented_cases.append({
+                        "case_id": f"BOU{case_num:03d}",
+                        "title": f"{param_name}设置为{enum_val}",
+                        "category": "boundary",
+                        "request": {
+                            "method": http_method,
+                            "url": full_url,
+                            "headers": {"Content-Type": "application/json"},
+                            request_key: test_params
+                        },
+                        "expected": {
+                            "status_code": 200,
+                            "response": {"data": "exists"}
+                        }
+                    })
+                    case_num += 1
+            elif ptype in ['integer', 'number']:
+                # 数值类型：测试0、1
+                for value in [0, 1]:
+                    test_params = valid_params.copy()
+                    test_params[param_name] = value
+
+                    supplemented_cases.append({
+                        "case_id": f"BOU{case_num:03d}",
+                        "title": f"{param_name}设置为{value}",
+                        "category": "boundary",
+                        "request": {
+                            "method": http_method,
+                            "url": full_url,
+                            "headers": {"Content-Type": "application/json"},
+                            request_key: test_params
+                        },
+                        "expected": {
+                            "status_code": 200,
+                            "response": {"data": "exists"}
+                        }
+                    })
+                    case_num += 1
+            elif ptype == 'string':
+                # 字符串类型：测试空字符串
+                test_params = valid_params.copy()
+                test_params[param_name] = ''
+
+                supplemented_cases.append({
+                    "case_id": f"BOU{case_num:03d}",
+                    "title": f"{param_name}设置为空字符串",
+                    "category": "boundary",
+                    "request": {
+                        "method": http_method,
+                        "url": full_url,
+                        "headers": {"Content-Type": "application/json"},
+                        request_key: test_params
+                    },
+                    "expected": {
+                        "status_code": 200,
+                        "response": {"data": "exists"}
+                    }
+                })
+                case_num += 1
+
+        # 为每个数值类型参数补充类型错误测试
+        for param_name in param_names:
+            if param_name in covered_type_error_params:
+                continue
+            param_info = params_info.get(param_name, {})
+            if param_info.get('type') in ['integer', 'number']:
+                test_params = {param_name: "abc"}
+
+                supplemented_cases.append({
+                    "case_id": f"ABN{case_num:03d}",
+                    "title": f"{param_name}设置为非数字类型",
+                    "category": "abnormal",
+                    "request": {
+                        "method": http_method,
+                        "url": full_url,
+                        "headers": {"Content-Type": "application/json"},
+                        request_key: test_params
+                    },
+                    "expected": {
+                        "status_code": 400,
+                        "response": {"data": "exists"}
+                    }
+                })
+                case_num += 1
+
+        # 为每个必填参数补充缺失测试
+        for param_name, info in params_info.items():
+            if param_name in covered_missing_params:
+                continue
+            if info.get('required'):
+                supplemented_cases.append({
+                    "case_id": f"ABN{case_num:03d}",
+                    "title": f"{param_name}缺失",
+                    "category": "abnormal",
+                    "request": {
+                        "method": http_method,
+                        "url": full_url,
+                        "headers": {"Content-Type": "application/json"},
+                        request_key: {}
+                    },
+                    "expected": {
+                        "status_code": 400,
+                        "response": {"data": "exists"}
+                    }
+                })
+                case_num += 1
+
+        # 为每个参数补充无效等价类测试（空字符串、超范围数值等）
+        invalid_values_by_type = {
+            'string': '',                       # 空字符串
+            'integer': -999999,                 # 超大负数
+            'number': -999999.99,               # 浮点负数
+            'boolean': 'invalid',               # 非布尔值
+        }
+        for param_name in param_names:
+            if param_name in covered_illegal_params:
+                continue
+            param_info = params_info.get(param_name, {})
+            ptype = param_info.get('type', 'string')
+            invalid_value = invalid_values_by_type.get(ptype, 'invalid_value')
+
+            test_params = valid_params.copy()
+            test_params[param_name] = invalid_value
+
+            supplemented_cases.append({
+                "case_id": f"EQU{case_num:03d}",
+                "title": f"{param_name}设置为{invalid_value}",
+                "category": "equivalence",
+                "request": {
+                    "method": http_method,
+                    "url": full_url,
+                    "headers": {"Content-Type": "application/json"},
+                    request_key: test_params
+                },
+                "expected": {
+                    "status_code": 400,
+                    "response": {"data": "exists"}
+                }
+            })
+            case_num += 1
+
+        return supplemented_cases
 
     def generate(self, api_data: Dict[str, Any]) -> List[Dict[str, Any]]:
         """生成测试用例（每个接口只调用一次LLM）
@@ -964,14 +1618,17 @@ params 必须包含 API 文档中的全部参数：
         """
         # 分析API参数数量，动态调整用例数量
         param_count = self._count_api_params(api_data)
-        base_count = max(8, min(12, param_count // 2 + 4))
 
         # 各类别用例数量
+        # 等价类：最多5个（1个有效+2-4个无效）
+        # 边界值：根据参数数量
+        # 正常流：最多2个
+        # 异常流：根据参数数量
         counts = {
-            'equivalence': base_count,
-            'boundary': base_count,
-            'normal': base_count - 2,
-            'abnormal': base_count,
+            'equivalence': min(5, max(3, param_count)),
+            'boundary': min(8, max(4, param_count)),
+            'normal': 2,
+            'abnormal': min(8, max(4, param_count)),
         }
 
         print(f"  -> 开始生成测试用例（目标: EQU{counts['equivalence']}/BOU{counts['boundary']}/NOR{counts['normal']}/ABN{counts['abnormal']}）")
@@ -996,15 +1653,70 @@ params 必须包含 API 文档中的全部参数：
                 unique_cases.append(case)
 
         # 智能去重
-        seen_cases = set()
         final_cases = []
+        seen_cases = set()
+
+        def _extract_case_key(title: str, category: str) -> str:
+            """提取用例的核心key，用于去重
+
+            规则：
+            - "[参数名]缺失" / "缺少必填参数[参数名]" -> "{category}:{param}:缺失"
+            - "[参数名]设置为空字符串" -> "{category}:{param}:空字符串"
+            - "[参数名]设置为[值]" -> "{category}:{param}:设置值"
+            - "所有参数使用有效值" -> "{category}:所有参数有效"
+            - "使用所有必填参数" -> "{category}:必填参数有效"
+            - 其他情况使用原标题
+            """
+            import re
+
+            # 提取参数名的模式
+            param_patterns = [
+                (r'缺少必填参数(\w+)', 1),      # "缺少必填参数name"
+                (r'(\w+)缺失', 1),               # "name缺失"
+                (r'(\w+)设置为(.+)', 1),         # "name设置为空字符串"
+                (r'(\w+)使用(.+)', 1),           # "name使用有效值"
+            ]
+
+            for pattern, group_idx in param_patterns:
+                match = re.search(pattern, title)
+                if match:
+                    param = match.group(group_idx)
+                    # 判断测试类型
+                    if '缺失' in title or '缺少' in title:
+                        test_type = '缺失'
+                    elif '空字符串' in title:
+                        test_type = '空字符串'
+                    elif '无效' in title:
+                        test_type = '无效'
+                    elif '非数字' in title:
+                        test_type = '类型错误'
+                    else:
+                        test_type = '设置值'
+                    return f"{category}:{param}:{test_type}"
+
+            # 特殊标题
+            if '所有参数使用有效值' in title:
+                return f"{category}:所有参数有效"
+            if '使用所有必填参数' in title:
+                return f"{category}:必填参数有效"
+            if '基本查询' in title or '正常使用' in title:
+                return f"{category}:正常查询"
+
+            # 默认使用原标题
+            return f"{category}:{title}"
+
         for case in unique_cases:
             cat = case.get('category', '')
-            params = case.get('request', {}).get('params', {})
-            case_key = f"{cat}:{json.dumps(params, sort_keys=True, default=str)}"
+            title = case.get('title', '')
+
+            case_key = _extract_case_key(title, cat)
+
             if case_key not in seen_cases:
                 seen_cases.add(case_key)
                 final_cases.append(case)
+
+        # 补充缺失的测试类型（超长字符串、类型错误、必填参数缺失、边界值等）
+        final_cases = self._supplement_missing_tests(final_cases, api_data)
 
         # 统计各类别数量
         stats = {}
@@ -1201,9 +1913,17 @@ params 必须包含 API 文档中的全部参数：
                         all_params.append(f"  [{param_type}] {param.get('name', '')} - {param.get('description', '')} (类型: {param.get('type', 'any')}, {required})")
             params_text = "\n".join(all_params) if all_params else json.dumps(request_params, ensure_ascii=False, indent=2)
 
+        # 检测是否有请求参数
+        has_request_params = bool(params_text.strip()) and params_text.strip() != '[]' and 'request_parameters' not in str(request_params)
+
         # 构建接口类型提示
         interface_type_hint = ""
-        if is_query:
+
+        # 如果没有请求参数，添加特殊提示
+        if not has_request_params:
+            interface_type_hint = "\n## 接口类型：无参查询接口\n此接口没有定义请求参数：\n- 测试用例的 params 使用空对象 {{}}\n- 只需验证 API 能正常返回数据\n- 异常测试可验证认证/权限异常"
+
+        elif is_query:
             interface_type_hint = "\n## 接口类型：查询类接口\n重点验证：筛选条件、分页参数、数据完整性、返回字段结构"
             if has_pagination:
                 interface_type_hint += "\n- 分页参数：page=1正常、page=0/负数、超大页码、pageSize边界值"
@@ -1241,13 +1961,14 @@ params 必须包含 API 文档中的全部参数：
             # 列表查询接口
             response_hint = """
 ## 响应结构信息
-这是一个列表查询接口：
-- 返回 data 包含列表数据
+这是一个列表查询接口，返回 data 包含列表数据。
+
 ## 响应验证规则（必须严格遵守）
 - success 时：status_code=200（不要预设 response.code）
-- response.data 使用通用验证：
-  * 列表用 "array_length>=1" 或 "array_length>=0"
-- **绝对禁止**臆测字段名
+- response.data 是列表，使用通用验证：
+  * **必须使用 "array_length>=0"**（允许空数组，因为查询可能无结果）
+  * 不要预设数据一定存在或数量
+- **绝对禁止**臆测具体字段名或数据内容
 """
 
         return f"""

@@ -6,6 +6,7 @@
 使用方式:
     python scripts/refresh_token.py
     python scripts/refresh_token.py --url http://120.79.173.8:8201/v1/oauth/devLogin
+    python scripts/refresh_token.py --config config.yaml
 """
 
 import requests
@@ -97,7 +98,7 @@ def update_config_token(config_path: str, token: str) -> bool:
         with open(config_path, 'w', encoding='utf-8') as f:
             yaml.dump(config, f, allow_unicode=True, sort_keys=False)
 
-        print(f"Token已更新到 config.yaml")
+        print(f"Token已更新到 {config_path}")
         return True
     except Exception as e:
         print(f"更新配置失败: {e}")

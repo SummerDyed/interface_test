@@ -11,7 +11,9 @@
       "Bash(git commit -m:*)",
       "Bash(ls:*)",
       "Bash(dir:*)",
-      "Bash(git reset)"
+      "Bash(git reset)",
+      "Bash(if not exist \"config\" mkdir:*)",
+      "Bash(timeout:*)"
     ]
   }
 }

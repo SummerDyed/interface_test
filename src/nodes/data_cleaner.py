@@ -356,9 +356,11 @@ class DataCleaner:
                                     bp['name'] = bp.pop('field_name', bp.get('name', ''))
                                 parameters.extend(body_params)
 
-                    # 提取响应状态码
+                    # 提取响应状态码和响应结构
                     responses = operation.get('responses', {})
                     response_codes = []
+                    response_schema = None
+
                     for status_code, response_spec in responses.items():
                         desc = ''
                         if 'description' in response_spec:
@@ -366,10 +368,29 @@ class DataCleaner:
                         elif '$ref' in response_spec:
                             # 处理响应 $ref（简化处理）
                             pass
+
                         response_codes.append({
                             'code': int(status_code) if status_code.isdigit() else status_code,
                             'description': desc
                         })
+
+                        # 提取响应结构（只提取 200 成功响应）
+                        if status_code == '200' and 'content' in response_spec:
+                            content = response_spec['content']
+                            # 获取第一个 content type（通常是 */* 或 application/json）
+                            first_content = None
+                            for content_type in content.keys():
+                                first_content = content[content_type]
+                                break
+
+                            if first_content and 'schema' in first_content:
+                                schema_ref = first_content['schema'].get('$ref', '')
+                                if schema_ref:
+                                    schema_name = schema_ref.split('/')[-1]
+                                    if schema_name in schemas:
+                                        response_schema = self._extract_response_schema(
+                                            schemas[schema_name], schemas
+                                        )
 
                     # 分类标签
                     category = ''
@@ -383,6 +404,7 @@ class DataCleaner:
                         'endpoint_description': description,
                         'request_parameters': parameters,
                         'response_status_codes': response_codes,
+                        'response_schema': response_schema,  # 响应数据结构
                         'tags': tags,
                         'category': category,
                         'filename': file_path.name,
@@ -453,6 +475,70 @@ class DataCleaner:
             fields.append(field_info)
 
         return fields
+
+    def _extract_response_schema(self, schema: Dict, all_schemas: Dict) -> Dict[str, Any]:
+        """从 schema 中提取响应结构信息
+
+        Args:
+            schema: 响应 schema 定义
+            all_schemas: 所有 schemas
+
+        Returns:
+            响应结构字典，包含字段列表和嵌套结构
+        """
+        if not schema or not isinstance(schema, dict):
+            return {}
+
+        result = {
+            'name': schema.get('description', 'Response'),
+            'type': schema.get('type', 'object'),
+            'description': schema.get('description', ''),
+            'fields': []
+        }
+
+        properties = schema.get('properties', {})
+        for field_name, field_schema in properties.items():
+            field_info = {
+                'name': field_name,
+                'type': field_schema.get('type', 'any'),
+                'description': field_schema.get('description', ''),
+            }
+
+            # 处理 $ref
+            if '$ref' in field_schema:
+                ref_name = field_schema['$ref'].split('/')[-1]
+                if ref_name in all_schemas:
+                    nested_schema = self._extract_response_schema(all_schemas[ref_name], all_schemas)
+                    field_info['type'] = 'object'
+                    field_info['nested'] = nested_schema
+                    field_info['ref'] = ref_name
+
+            # 处理数组类型
+            if field_info['type'] == 'array' and 'items' in field_schema:
+                items = field_schema['items']
+                if '$ref' in items:
+                    ref_name = items['$ref'].split('/')[-1]
+                    if ref_name in all_schemas:
+                        nested_schema = self._extract_response_schema(all_schemas[ref_name], all_schemas)
+                        field_info['items'] = {
+                            'type': 'object',
+                            'nested': nested_schema,
+                            'ref': ref_name
+                        }
+                elif 'type' in items:
+                    field_info['items'] = {'type': items['type']}
+
+            # 获取示例值
+            if 'example' in field_schema:
+                field_info['example'] = field_schema['example']
+
+            # 获取枚举值
+            if 'enum' in field_schema:
+                field_info['enum_values'] = field_schema['enum']
+
+            result['fields'].append(field_info)
+
+        return result
 
     def _process_document(self, file_path: Path) -> List[Dict[str, Any]]:
         """处理单个文档

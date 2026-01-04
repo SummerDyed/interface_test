@@ -150,3 +150,75 @@ class ConfigLoader:
             执行入口配置字典，包含 default 和 allowed 配置
         """
         return self._config.get('entry', {})
+
+    @property
+    def database_config(self) -> Dict[str, Any]:
+        """获取数据库配置
+
+        Returns:
+            数据库配置字典，包含连接信息和事务设置
+        """
+        return self._config.get('database', {})
+
+    @property
+    def parameter_defaults(self) -> Dict[str, Any]:
+        """获取参数默认配置
+
+        加载并返回 config/parameters.yaml 中的参数默认配置。
+        包含 global_defaults（全局通用参数）和 api_defaults（按接口配置）。
+
+        Returns:
+            参数配置字典，包含 global_defaults、api_defaults、parameter_constraints
+        """
+        # 尝试加载独立的参数配置文件
+        params_path = Path("config/parameters.yaml")
+        if params_path.exists():
+            try:
+                with open(params_path, 'r', encoding='utf-8') as f:
+                    return yaml.safe_load(f) or {}
+            except yaml.YAMLError:
+                pass
+        # 如果独立文件不存在，尝试从主配置中获取（向后兼容）
+        return self._config.get('parameter_defaults', {})
+
+    def get_api_default_params(self, endpoint: str) -> Dict[str, Any]:
+        """获取指定接口的参数默认值
+
+        Args:
+            endpoint: API路径，如 "/api/v1/user/nurse/recommend"
+
+        Returns:
+            参数默认值字典，不存在返回空字典
+        """
+        param_config = self.parameter_defaults
+        api_defaults = param_config.get('api_defaults', {})
+        return api_defaults.get(endpoint, {})
+
+    def get_global_default(self, param_name: str) -> Any:
+        """获取全局通用参数的默认值
+
+        Args:
+            param_name: 参数名，如 "page"、"status"
+
+        Returns:
+            默认值，不存在返回 None
+        """
+        param_config = self.parameter_defaults
+        global_defaults = param_config.get('global_defaults', {})
+        for category in global_defaults.values():
+            if param_name in category:
+                return category[param_name]
+        return None
+
+    def get_param_constraint(self, param_name: str) -> Dict[str, Any]:
+        """获取参数的约束定义
+
+        Args:
+            param_name: 参数名
+
+        Returns:
+            约束定义字典，包含 type、min、max、enum 等
+        """
+        param_config = self.parameter_defaults
+        constraints = param_config.get('parameter_constraints', {})
+        return constraints.get(param_name, {})

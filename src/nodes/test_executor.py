@@ -2,28 +2,37 @@
 测试执行器模块
 
 并行执行测试用例，汇总测试结果并生成报告。
+支持数据库事务回滚，确保测试数据隔离。
 """
 
 import json
+import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
+from src.nodes.data_preparer import DataPreparer, DynamicValueResolver
+from src.nodes.db_manager import DBManager
 from src.nodes.http_executor import HTTPExecutor
 from src.nodes.response_analyzer import ResponseAnalyzer
+
+logger = logging.getLogger(__name__)
 
 
 class TestExecutor:
     """测试执行器
 
     负责读取测试用例、并行执行测试、调用 LLM 分析结果并生成测试报告。
+    支持数据库事务回滚，确保测试数据隔离。
 
     Attributes:
         config: 配置字典
         llm_client: LLM 客户端实例
         http_executor: HTTP 请求执行器
         response_analyzer: LLM 响应分析器
+        db_manager: 数据库事务管理器
+        data_preparer: 测试数据准备器
         results_dir: 结果输出目录
         timestamp: 时间戳
     """
@@ -42,6 +51,18 @@ class TestExecutor:
         self.response_analyzer = ResponseAnalyzer(config, llm_client)
         self.results_dir = Path("test_results")
         self.timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+
+        # 初始化数据库管理器（事务回滚功能）
+        db_config = config.get('database', {})
+        self.db_manager = None
+        self.data_preparer = None
+        if db_config.get('enabled', False):
+            self.db_manager = DBManager(db_config)
+            if self.db_manager.connect():
+                self.data_preparer = DataPreparer(self.db_manager)
+                print("[DB] 数据库连接成功，事务回滚功能已启用")
+            else:
+                print("[DB] 数据库连接失败，事务回滚功能不可用")
 
     def run(self, combined_data: Dict[str, Any], test_source_file: str = '', test_result_files: List[str] = None) -> Dict[str, Any]:
         """执行测试用例
@@ -238,6 +259,8 @@ class TestExecutor:
     def _execute_case(self, test_case: Dict[str, Any]) -> Dict[str, Any]:
         """执行单个测试用例
 
+        支持事务回滚和数据准备功能。
+
         Args:
             test_case: 测试用例（支持 test_steps 或 request 格式）
 
@@ -245,33 +268,79 @@ class TestExecutor:
             用例执行结果
         """
         case_id = test_case.get('case_id', 'Unknown')
+        use_transaction = test_case.get('transaction', False) and self.db_manager is not None
 
-        # 支持两种格式：test_steps 或 request+expected
-        test_steps = test_case.get('test_steps', [])
-        request = test_case.get('request', {})
-        expected = test_case.get('expected', {})
+        # 数据准备结果
+        setup_result = {}
 
+        # ===== 1. 数据准备阶段 =====
+        if test_case.get('setup') and self.data_preparer:
+            try:
+                setup_config = test_case['setup']
+                logger.info(f"数据准备: {setup_config.get('table')} - {setup_config.get('action')}")
+                setup_result = self.data_preparer.setup(setup_config)
+                if setup_result:
+                    print(f"  [SETUP] {case_id} - 数据准备成功")
+            except Exception as e:
+                print(f"  [SETUP] {case_id} - 数据准备失败: {e}")
+                logger.error(f"数据准备失败: {e}")
+
+        # ===== 2. 开启事务（如果启用） =====
+        transaction_started = False
+        if use_transaction:
+            transaction_started = self.db_manager.begin_transaction()
+            if transaction_started:
+                print(f"  [TX] {case_id} - 事务已开启")
+
+        # ===== 3. 执行测试 =====
         step_results = []
         all_passed = True
         first_failure_reason = None
 
-        # 如果有 test_steps，使用旧格式
-        if test_steps:
-            for step in test_steps:
-                try:
-                    execution_result = self.http_executor.execute_request(step)
-                except Exception as e:
-                    execution_result = {
-                        'success': False,
-                        'error': f"HTTP 请求异常: {str(e)}",
-                        'status_code': None,
-                        'body': None,
-                        'duration_ms': 0,
-                    }
+        try:
+            # 支持两种格式：test_steps 或 request+expected
+            test_steps = test_case.get('test_steps', [])
+            request = test_case.get('request', {})
+            expected = test_case.get('expected', {})
 
+            # 解析请求中的动态值
+            if request:
+                request = self._resolve_request_values(request, setup_result)
+
+            # 如果有 test_steps，使用旧格式
+            if test_steps:
+                for step in test_steps:
+                    execution_result = self._execute_step_with_setup(step, setup_result)
+
+                    if execution_result.get('success', False):
+                        api_info = test_case.get('api_info', {})
+                        analysis = self.response_analyzer.analyze(test_case, execution_result, api_info)
+                    else:
+                        analysis = {
+                            'passed': False,
+                            'reason': execution_result.get('error', 'Unknown error'),
+                            'actual_result': '',
+                        }
+
+                    step_result = {
+                        'step': step.get('step', ''),
+                        'execution': execution_result,
+                        'analysis': analysis,
+                    }
+                    step_results.append(step_result)
+
+                    if not analysis.get('passed', False):
+                        all_passed = False
+                        if first_failure_reason is None:
+                            first_failure_reason = analysis.get('reason', '')
+
+            # 使用 request + expected 新格式
+            elif request:
+                execution_result = self._execute_request(request)
+
+                # 分析响应
                 if execution_result.get('success', False):
-                    api_info = test_case.get('api_info', {})
-                    analysis = self.response_analyzer.analyze(test_case, execution_result, api_info)
+                    analysis = self._analyze_response(test_case, expected, execution_result)
                 else:
                     analysis = {
                         'passed': False,
@@ -280,39 +349,34 @@ class TestExecutor:
                     }
 
                 step_result = {
-                    'step': step.get('step', ''),
+                    'step': 'request',
                     'execution': execution_result,
                     'analysis': analysis,
                 }
                 step_results.append(step_result)
+                all_passed = analysis.get('passed', False)
+                first_failure_reason = analysis.get('reason', '')
 
-                if not analysis.get('passed', False):
-                    all_passed = False
-                    if first_failure_reason is None:
-                        first_failure_reason = analysis.get('reason', '')
-        # 使用 request + expected 新格式
-        elif request:
-            execution_result = self._execute_request(request)
+        except Exception as e:
+            all_passed = False
+            first_failure_reason = f"执行异常: {str(e)}"
+            logger.error(f"用例执行异常: {case_id} - {e}")
 
-            # 分析响应
-            if execution_result.get('success', False):
-                analysis = self._analyze_response(test_case, expected, execution_result)
+        # ===== 4. 提交或回滚 =====
+        if transaction_started:
+            # 判断是否对数据库产生了修改
+            # GET 请求通常不修改数据，不需要回滚
+            # POST/PUT/PATCH/DELETE 会修改数据，需要回滚
+            should_rollback = self._should_rollback(request, test_steps)
+            if should_rollback:
+                self.db_manager.rollback()
+                print(f"  [TX] {case_id} - 数据已回滚")
             else:
-                analysis = {
-                    'passed': False,
-                    'reason': execution_result.get('error', 'Unknown error'),
-                    'actual_result': '',
-                }
+                # GET 请求，不回滚（事务自动提交）
+                self.db_manager.commit() if self.db_manager.in_transaction else None
+                print(f"  [TX] {case_id} - 查询操作，事务已提交")
 
-            step_result = {
-                'step': 'request',
-                'execution': execution_result,
-                'analysis': analysis,
-            }
-            step_results.append(step_result)
-            all_passed = analysis.get('passed', False)
-            first_failure_reason = analysis.get('reason', '')
-
+        # 返回测试结果
         return {
             'case_id': case_id,
             'title': test_case.get('title', ''),
@@ -321,6 +385,59 @@ class TestExecutor:
             'step_results': step_results,
             'executed_at': datetime.utcnow().isoformat(),
         }
+
+    def _should_rollback(self, request: Dict[str, Any], test_steps: List[Dict]) -> bool:
+        """判断是否应该回滚事务
+
+        只有对数据产生修改的操作才需要回滚：
+        - POST/PUT/PATCH/DELETE -> 需要回滚
+        - GET/HEAD/OPTIONS -> 不需要回滚
+
+        Args:
+            request: 请求配置
+            test_steps: 测试步骤列表
+
+        Returns:
+            是否应该回滚
+        """
+        # 检查主请求
+        if request:
+            method = request.get('method', 'GET').upper()
+            if method in ('GET', 'HEAD', 'OPTIONS'):
+                return False  # 查询操作，不回滚
+            return True  # 修改操作，回滚
+
+        # 检查 test_steps
+        if test_steps:
+            for step in test_steps:
+                method = step.get('method', 'GET').upper()
+                if method in ('GET', 'HEAD', 'OPTIONS'):
+                    continue  # 查询操作
+                return True  # 发现修改操作，需要回滚
+
+        return False  # 默认为不回滚
+
+    def _resolve_request_values(self, request: Dict[str, Any], setup_result: Dict[str, Any]) -> Dict[str, Any]:
+        """解析请求中的动态值
+
+        Args:
+            request: 原始请求
+            setup_result: 数据准备结果
+
+        Returns:
+            解析后的请求
+        """
+        if not setup_result:
+            return request
+
+        resolver = DynamicValueResolver(setup_result)
+        return resolver.resolve(request)
+
+    def _execute_step_with_setup(self, step: Dict[str, Any], setup_result: Dict[str, Any]) -> Dict[str, Any]:
+        """执行步骤（带动态值解析）"""
+        # 解析请求中的动态值
+        resolved_request = self._resolve_request_values(step, setup_result)
+        return self.http_executor.execute_request(resolved_request)
 
     def _execute_request(self, request: Dict[str, Any]) -> Dict[str, Any]:
         """执行 request 格式的 HTTP 请求
@@ -685,6 +802,31 @@ class TestExecutor:
             expected_code = expected_response.get('code')
             if expected_code is not None:
                 actual_code = actual_response.get('code', actual_response.get('errno'))
+                # 支持 "!=" 规则（用于验证异常响应）
+                if isinstance(expected_code, str) and expected_code.startswith('!='):
+                    threshold = expected_code[2:]
+                    try:
+                        threshold_num = float(threshold)
+                        if actual_code == threshold_num:
+                            return {
+                                'passed': False,
+                                'reason': f"响应 code 应 != {threshold_num}: 实际 {actual_code}",
+                                'actual_result': f"code={actual_code}",
+                            }
+                    except (ValueError, TypeError):
+                        if str(actual_code) == threshold:
+                            return {
+                                'passed': False,
+                                'reason': f"响应 code 应 != {threshold}: 实际 {actual_code}",
+                                'actual_result': f"code={actual_code}",
+                            }
+                    # 验证通过（actual_code != expected threshold）
+                    return {
+                        'passed': True,
+                        'reason': f"验证通过: code={actual_code} != {threshold}",
+                        'actual_result': f"code={actual_code}",
+                    }
+
                 # 兼容处理：成功时 code 可能是 0 或 200
                 success_codes = [0, 200]
                 # 如果期望的是成功（code >= 0），检查实际 code 是否在成功码列表中
@@ -736,6 +878,27 @@ class TestExecutor:
         if not isinstance(rule, str):
             # 如果 rule 是布尔值或数字，转换为字符串处理
             rule = str(rule)
+
+        # "!=" - 不等于比较（用于验证异常响应，如 code != 0）
+        if rule.startswith('!='):
+            threshold = rule[2:]
+            # 尝试数值比较
+            try:
+                threshold_num = float(threshold)
+                if field_value == threshold_num:
+                    return {
+                        'passed': False,
+                        'reason': f"字段 {field} 值应 != {threshold_num}: 实际 {field_value}",
+                        'actual_result': f"{field}={field_value}",
+                    }
+            except (ValueError, TypeError):
+                # 字符串比较
+                if str(field_value) == threshold:
+                    return {
+                        'passed': False,
+                        'reason': f"字段 {field} 值应 != {threshold}: 实际 {field_value}",
+                        'actual_result': f"{field}={field_value}",
+                    }
 
         # ">0" / "<0" / ">=10" / "<=100" / ">=-5" / "<=1000" - 数值比较
         if rule.startswith('>='):
@@ -920,13 +1083,12 @@ class TestExecutor:
                 first_case = test_cases[0]
                 url = first_case.get('step_results', [{}])[0].get('execution', {}).get('url', '')
                 if url:
-                    # 从 URL 路径提取接口名称，如 /api/v1/user/nurse/recommend -> 用户端技师推荐
+                    # 从 URL 路径提取接口名称
                     path = url.split('?')[0]  # 移除查询参数
                     # 获取路径最后一段作为基础
                     path_parts = path.rstrip('/').split('/')
                     if path_parts:
                         last_part = path_parts[-1]
-                        # 将 snake_case 或连字符转换为中文描述（保留原样）
                         name = last_part
 
         # 如果仍然没有名称，使用时间戳
@@ -969,3 +1131,26 @@ class TestExecutor:
             'test_cases_file': 'combined.json',
             'timestamp': self.timestamp,
         }
+
+    def close(self) -> None:
+        """关闭数据库连接"""
+        if self.db_manager:
+            self.db_manager.close()
+            print("[DB] 数据库连接已关闭")
+
+
+class ResponseAnalyzer:
+    """响应分析器
+
+    用于使用LLM分析测试响应结果，判断测试是否通过。
+    """
+
+    def __init__(self, config: Dict[str, Any], llm_client: Any) -> None:
+        """初始化响应分析器
+
+        Args:
+            config: 配置字典
+            llm_client: LLM客户端实例
+        """
+        self.config = config
+        self.llm_client = llm_client

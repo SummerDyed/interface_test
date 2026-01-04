@@ -2,6 +2,7 @@ llm:
   provider: minimax
   model: abab6.5-chat
   api_key: sk-api-t6lQ-SFTmkc1T1dRJGGnGjiptqGq1jL0DsoQTC1ZuysfXPye7C2foRrlt1-ogy__lX82IHOgtZGqoLD9_ZE9R5ubh1IXBuBJL5MUoCrITtxngrsjFDra94c
+
   base_url: https://api.minimax.chat/v1/chat/completions  # MiniMax API 地址
 
   # 响应限制规则
@@ -10,14 +11,13 @@ llm:
     soft_limit: true          # True=软限制(提示词引导，不截断)，False=硬限制(API截断)
     no_cache: true            # 禁用缓存，每次请求强制重新生成
 auth:
-  default_token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjksInJuU3RyIjoiRXdwQlhYUGQxREJtV0F0cExwSEwzcHVjTUp4cTJXMGkifQ.91gNBXM5oXYYDcJzgZLibnn2rBTEQbDs2W_ZZeQMh5Y
+  default_token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiaVhUVGNCNnpqRE9zVFQ1Rnc4S3hwb2lmWklCNVN1ZzIifQ.WzjZna94O4fE1EA8ePifeKNuhwUgPcVi1XZbosy8Xmc
   token_header: Authorization
   token_prefix: 'Bearer '
 
 # 测试服务器配置
 test_server:
-  url: http://120.79.173.8:8201  # 目标测试服务器地址
-  base_path: /maiban-nurse  # URL路径前缀
+  url: http://120.79.173.8:8201/maiban-user # 目标测试服务器地址（需拼接API路径）
 
 test:
   retry:
@@ -227,12 +227,25 @@ prompts:
     数量要求：每类5-10个，去重后总用例数15-30个为佳
 
 entry:
-  default: api_documents
+  default: api_documents  # 默认测试目录
   allowed:
   - api_documents
   - cleaned_data
   - test_cases
   - test_results
+
+# 数据库配置（用于事务回滚）
+database:
+  enabled: true
+  type: mysql
+  host: "120.79.173.8"
+  port: 3306
+  username: "root"
+  password: "root"  # 直接设置密码
+  database: "maiban_nurse"
+  charset: "utf8mb4"
+  pool_size: 5  # 连接池大小
+  pool_recycle: 3600  # 连接回收时间（秒）
 scheduler:
   enabled: false
   timezone: Asia/Shanghai

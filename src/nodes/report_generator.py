@@ -14,6 +14,27 @@ from typing import Any, Dict, List, Optional
 from src.nodes.allure_converter import AllureConverter
 
 
+def _format_response_with_array_details(json_str: str) -> str:
+    """格式化响应体
+
+    直接返回JSON格式化结果，不添加额外注释。
+
+    Args:
+        json_str: JSON字符串
+
+    Returns:
+        格式化后的字符串
+    """
+    try:
+        data = json.loads(json_str)
+        if not isinstance(data, dict):
+            return json.dumps(data, indent=2, ensure_ascii=False)
+        # 直接格式化JSON，不添加额外注释
+        return json.dumps(data, indent=2, ensure_ascii=False)
+    except:
+        return json_str
+
+
 class ReportGenerator:
     """Allure 报告生成器
 
@@ -566,10 +587,12 @@ class ReportGenerator:
             request_details = ""
             response_details = ""
             token_details = ""
+            validation_details = ""
 
             for step in step_results:
                 step_name = step.get('step', '')
                 exec_result = step.get('execution', {})
+                analysis = step.get('analysis', {})
 
                 if step_name == 'request':
                     # 请求详情
@@ -626,10 +649,8 @@ class ReportGenerator:
                     resp_body = exec_result.get('response_body', '')
                     status_code = exec_result.get('status_code', 'N/A')
                     if resp_body:
-                        try:
-                            formatted_body = json.dumps(json.loads(resp_body), indent=2, ensure_ascii=False)
-                        except:
-                            formatted_body = resp_body
+                        # 使用增强的格式化函数，显示数组字段的详细结构
+                        formatted_body = _format_response_with_array_details(resp_body)
 
                         response_details = f"""
                         <div class="response-details">
@@ -644,16 +665,53 @@ class ReportGenerator:
                         </div>
                         """
 
-                elif step_name == 'response' or 'analysis' in step:
-                    # 响应详情
+                    # 验证详情 - 显示预期规则和实际结果
+                    validation_details = ""
+                    if analysis:
+                        expected = result.get('validation', {})  # 预期验证规则
+                        actual_result = analysis.get('actual_result', '')
+                        analysis_reason = analysis.get('reason', '')
+                        analysis_passed = analysis.get('passed', True)
+
+                        # 获取验证规则显示
+                        expected_rules = ""
+                        if expected:
+                            expected_rules = json.dumps(expected, indent=2, ensure_ascii=False)
+                        else:
+                            expected_rules = "使用默认验证规则（status_code=200, data存在）"
+
+                        validation_details = f"""
+                        <div class="validation-details">
+                            <h4>验证结果</h4>
+                            <table class="details-table">
+                                <tr>
+                                    <td class="label">验证状态</td>
+                                    <td class="value">
+                                        <span class="validation-status {'passed' if analysis_passed else 'failed'}">
+                                            {'通过' if analysis_passed else '失败'}
+                                        </span>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <td class="label">预期规则</td>
+                                    <td class="value"><pre class="code-block small">{expected_rules}</pre></td>
+                                </tr>
+                                <tr>
+                                    <td class="label">实际结果</td>
+                                    <td class="value"><pre class="code-block small">{actual_result}</pre></td>
+                                </tr>
+                                {f'<tr><td class="label">验证说明</td><td class="value">{analysis_reason}</td></tr>' if analysis_reason else ''}
+                            </table>
+                        </div>
+                        """
+
+                elif step_name == 'response':
+                    # 响应详情（仅当明确是 response 步骤时）
                     status_code = exec_result.get('status_code', 'N/A')
                     resp_body = exec_result.get('response_body', '')
 
-                    # 格式化响应体
-                    try:
-                        formatted_body = json.dumps(json.loads(resp_body), indent=2, ensure_ascii=False)
-                    except:
-                        formatted_body = resp_body
+                    # 格式化响应体（使用增强的格式化函数）
+                    formatted_body = _format_response_with_array_details(resp_body)
 
                     response_details = f"""
                     <div class="response-details">
@@ -681,6 +739,7 @@ class ReportGenerator:
         {request_details}
         {token_details}
         {response_details}
+        {validation_details}
         {failure_display}
     </div>
 """
@@ -1009,6 +1068,56 @@ class ReportGenerator:
             background: #fef2f2;
             color: #dc2626;
             font-size: 13px;
+        }}
+        .validation-details {{
+            padding: 15px 20px;
+            border-bottom: 1px solid var(--border-color);
+            background: #f0f9ff;
+        }}
+        .validation-details h4 {{
+            margin: 0 0 12px 0;
+            color: #0369a1;
+            font-size: 14px;
+        }}
+        .validation-status {{
+            padding: 4px 12px;
+            border-radius: 20px;
+            font-size: 12px;
+            font-weight: 600;
+        }}
+        .validation-status.passed {{
+            background: #d1fae5;
+            color: #059669;
+        }}
+        .validation-status.failed {{
+            background: #fee2e2;
+            color: #dc2626;
+        }}
+        .code-block.small {{
+            background: #1e293b;
+            color: #e2e8f0;
+            padding: 8px;
+            border-radius: 6px;
+            font-family: 'Monaco', 'Consolas', monospace;
+            font-size: 11px;
+            overflow-x: auto;
+            margin: 4px 0;
+            white-space: pre-wrap;
+            word-break: break-word;
+            max-height: 150px;
+            overflow-y: auto;
+        }}
+        /* 数组结构注释样式 */
+        .code-block .array-comment {{
+            color: #94a3b8;
+            font-style: italic;
+        }}
+        .code-block .array-field {{
+            color: #38bdf8;
+        }}
+        .code-block .array-empty {{
+            color: #fbbf24;
+            font-weight: bold;
         }}
         h2 {{
             color: var(--text-primary);
