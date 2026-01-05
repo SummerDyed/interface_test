@@ -49,6 +49,8 @@ class TestExecutor:
         self.timeout = config.get('test', {}).get('http_timeout', 30)
         self.http_executor = HTTPExecutor(config)
         self.response_analyzer = ResponseAnalyzer(config, llm_client)
+        print(f"[DEBUG] response_analyzer type: {type(self.response_analyzer)}")
+        print(f"[DEBUG] response_analyzer methods: {[m for m in dir(self.response_analyzer) if not m.startswith('_')]}")
         self.results_dir = Path("test_results")
         self.timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
@@ -314,7 +316,13 @@ class TestExecutor:
 
                     if execution_result.get('success', False):
                         api_info = test_case.get('api_info', {})
-                        analysis = self.response_analyzer.analyze(test_case, execution_result, api_info)
+                        expected = step.get('expected', {})
+                        case_info = {
+                            'case_id': test_case.get('case_id', step.get('step', 'Unknown')),
+                            'expected_result': expected.get('response', {}),
+                            'expected_status_code': str(expected.get('status_code', 200))
+                        }
+                        analysis = self.response_analyzer.analyze(case_info, execution_result, api_info)
                     else:
                         analysis = {
                             'passed': False,
@@ -340,7 +348,15 @@ class TestExecutor:
 
                 # 分析响应
                 if execution_result.get('success', False):
-                    analysis = self._analyze_response(test_case, expected, execution_result)
+                    # 构建 case_info 用于 LLM 分析
+                    case_info = {
+                        'case_id': case_id,
+                        'expected_result': expected.get('response', {}),
+                        'expected_status_code': str(expected.get('status_code', 200))
+                    }
+                    # 使用 LLM 进行响应分析
+                    api_data = test_case.get('api_info', {})
+                    analysis = self.response_analyzer.analyze(case_info, execution_result, api_data)
                 else:
                     analysis = {
                         'passed': False,
@@ -1139,18 +1155,5 @@ class TestExecutor:
             print("[DB] 数据库连接已关闭")
 
 
-class ResponseAnalyzer:
-    """响应分析器
-
-    用于使用LLM分析测试响应结果，判断测试是否通过。
-    """
-
-    def __init__(self, config: Dict[str, Any], llm_client: Any) -> None:
-        """初始化响应分析器
-
-        Args:
-            config: 配置字典
-            llm_client: LLM客户端实例
-        """
-        self.config = config
-        self.llm_client = llm_client
+# 删除本地的 ResponseAnalyzer 类，因为已经使用 src.nodes.response_analyzer.ResponseAnalyzer
+# 原有的不完整定义导致导入被覆盖，引发 "'ResponseAnalyzer' object has no attribute 'analyze'" 错误

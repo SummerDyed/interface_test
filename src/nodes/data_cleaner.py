@@ -3,6 +3,7 @@
 
 调用 LLM 将原始接口文档转换为标准化 JSON 格式。
 同时支持直接解析 OpenAPI 格式。
+生成包含 test_prompt_entries 的输出，供后续测试用例生成使用。
 """
 
 import hashlib
@@ -118,6 +119,16 @@ class DataCleaner:
         if all_interfaces:
             output_files = []
             for interface in all_interfaces:
+                # 生成测试提示词条目
+                print(f"  生成测试提示词条目...")
+                prompt_entries = self._generate_prompt_entries(interface)
+
+                # 构建输出数据（包含 interface + test_prompt_entries）
+                output_data = {
+                    "interface": interface,
+                    "test_prompt_entries": prompt_entries
+                }
+
                 # 优先级: endpoint_summary > test_hints.summary > filename
                 endpoint_summary = interface.get('endpoint_summary', '')
                 if not endpoint_summary and 'test_hints' in interface:
@@ -132,14 +143,13 @@ class DataCleaner:
                 summary_name = summary_name.replace(' ', '') if summary_name else 'unknown'
 
                 # 生成文件名: cleaned_{summary}.json
-                # 使用原始文件名，不做额外简化
                 output_filename = f"cleaned_{summary_name}.json"
                 output_file = self.output_dir / output_filename
 
                 with open(output_file, 'w', encoding='utf-8') as f:
-                    json.dump([interface], f, ensure_ascii=False, indent=2)
+                    json.dump(output_data, f, ensure_ascii=False, indent=2)
 
-                print(f"  -> 保存: {output_file}")
+                print(f"  -> 保存: {output_file} (含 {len(prompt_entries)} 个测试场景)")
                 output_files.append(output_file)
 
             print(f"\n数据清洗完成")
@@ -660,3 +670,529 @@ class DataCleaner:
                 score += 5
 
         return min(score, max_score)
+
+    def _generate_prompt_entries(self, interface: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """生成用例要求队列（基于干净接口数据拼接）
+
+        生成细化的用例要求，每个条目包含：
+        - case_id: 标准化的用例ID
+        - title: 描述性标题
+        - description: 详细描述
+        - prompt: LLM生成用例的提示词（干净的接口+要求，无示例）
+        - context: 断言时需要的接口上下文
+
+        Args:
+            interface: 干净接口数据
+
+        Returns:
+            用例要求条目列表
+        """
+        # 提取接口基本信息
+        method = interface.get('http_method', 'GET').upper()
+        path = interface.get('endpoint_path', '')
+        summary = interface.get('endpoint_summary', '')
+        description = interface.get('endpoint_description', '')
+        parameters = interface.get('request_parameters', [])
+        response_schema = interface.get('response_schema', {})
+
+        # 获取测试服务器地址
+        base_url = self.config.get('test_server', {}).get('url', 'http://localhost:8201')
+        full_url = f"{base_url}{path}"
+
+        # 分离 body 参数和 query 参数
+        body_params = [p for p in parameters if p.get('in') == 'body']
+        query_params = [p for p in parameters if p.get('in') != 'body']
+
+        # 构建 body 参数的示例值（用于 POST 请求的完整 body）
+        body_example = {}
+        for p in body_params:
+            param_name = p.get('name', '')
+            param_type = p.get('type', 'string')
+            example = p.get('example', '')
+            if param_type == 'boolean':
+                body_example[param_name] = False if example == '' else example
+            elif param_type in ['integer', 'number']:
+                body_example[param_name] = 0 if example == '' else example
+            else:
+                body_example[param_name] = '' if example == '' else example
+
+        # 构建参数描述
+        params_desc = []
+        for param in parameters:
+            param_name = param.get('name', '')
+            param_type = param.get('type', 'string')
+            required = param.get('required', False)
+            enum_vals = param.get('enum_values', [])
+            example = param.get('example', '')
+            desc = param.get('description', '')
+            param_in = param.get('in', 'query')
+
+            p = {
+                'name': param_name,
+                'type': param_type,
+                'required': required,
+                'enum': enum_vals,
+                'example': example,
+                'desc': desc,
+                'in': param_in
+            }
+            params_desc.append(p)
+
+        # 生成详细的用例要求队列
+        entries = []
+
+        # 判断是否是 POST/PUT/PATCH 请求（使用 body）
+        use_body = method in ['POST', 'PUT', 'PATCH'] and body_params
+
+        # 构建完整 body 的 JSON 字符串
+        if use_body:
+            import json as json_module
+            body_json_str = json_module.dumps(body_example, ensure_ascii=False)
+        else:
+            body_json_str = '{}'
+
+        # ===== 有参数的接口 =====
+        if params_desc:
+            for p in params_desc:
+                param_name = p['name']
+                param_type = p['type']
+                example_val = p['example'] if p['example'] else f'<{param_type}_有效值>'
+                enum_vals = p['enum']
+                param_in = p['in']
+
+                # 判断使用 body 还是 query
+                is_body_param = param_in == 'body' and use_body
+
+                # 1. 有效等价类 - 必填参数使用有效值
+                if p['required']:
+                    param_val = example_val
+                    # 计算JSON中的参数值格式
+                    if param_type == 'string' and p['example']:
+                        json_param_val = f'"{param_val}"'
+                    else:
+                        json_param_val = str(param_val)
+
+                    # 构建测试用的请求数据
+                    if is_body_param:
+                        # POST/PUT/PATCH: 使用完整 body，其他参数用有效值
+                        test_body = body_example.copy()
+                        test_body[param_name] = p['example'] if p['example'] else param_val
+                        request_body_str = json_module.dumps(test_body, ensure_ascii=False)
+                        request_part = f'"body":{request_body_str}'
+                        other_params = ''
+                    else:
+                        # GET/DELETE: 使用 query params
+                        request_body_str = '{}'
+                        request_part = f'"params":{{"{param_name}":{json_param_val}}}'
+                        other_params = ''
+
+                    entries.append({
+                        'case_id': f'VEL_{param_name.upper()[:8]}_001',
+                        'title': f'{param_name}使用有效值测试',
+                        'description': f'{summary}接口，{param_name}({param_type})必填参数使用有效值{param_val}',
+                        'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试参数: {param_name} ({param_type}, 必填)
+- 使用有效值: {param_val}
+- 描述: {p['desc'] or "无"}
+
+请生成1个测试用例JSON：
+{{"case_id":"VEL_{param_name.upper()[:8]}_001","title":"{param_name}有效值测试","category":"valid_eq","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":200,"expect_data_exists":true}}}}]''',
+                        'context': {
+                            'method': method,
+                            'path': path,
+                            'summary': summary,
+                            'description': description,
+                            'response_fields': self._get_response_fields(response_schema)
+                        }
+                    })
+
+                    # 2. 无效等价类 - 必填参数使用无效值（空字符串）
+                    if is_body_param:
+                        test_body = body_example.copy()
+                        test_body[param_name] = ""
+                        request_body_str = json_module.dumps(test_body, ensure_ascii=False)
+                        request_part = f'"body":{request_body_str}'
+                    else:
+                        request_part = f'"params":{{"{param_name}":""}}'
+
+                    entries.append({
+                        'case_id': f'INV_{param_name.upper()[:8]}_001',
+                        'title': f'{param_name}使用空值测试',
+                        'description': f'{summary}接口，{param_name}({param_type})必填参数使用空字符串',
+                        'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试参数: {param_name} ({param_type}, 必填)
+- 使用空值: ""
+- 描述: {p['desc'] or "无"}
+
+请生成1个测试用例JSON：
+{{"case_id":"INV_{param_name.upper()[:8]}_001","title":"{param_name}空值测试","category":"invalid_eq","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"空"}}}}]''',
+                        'context': {
+                            'method': method,
+                            'path': path,
+                            'summary': summary,
+                            'description': description,
+                            'response_fields': self._get_response_fields(response_schema)
+                        }
+                    })
+
+                    # 3. 无效等价类 - 必填参数使用错误类型
+                    if param_type in ['integer', 'number']:
+                        if is_body_param:
+                            test_body = body_example.copy()
+                            test_body[param_name] = "abc"
+                            request_body_str = json_module.dumps(test_body, ensure_ascii=False)
+                            request_part = f'"body":{request_body_str}'
+                        else:
+                            request_part = f'"params":{{"{param_name}":"abc"}}'
+
+                        entries.append({
+                            'case_id': f'INV_{param_name.upper()[:8]}_002',
+                            'title': f'{param_name}错误类型测试',
+                            'description': f'{summary}接口，{param_name}({param_type})必填参数传入字符串类型',
+                            'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试参数: {param_name} ({param_type}, 必填)
+- 使用错误类型: "abc" (应为数字)
+- 描述: {p['desc'] or "无"}
+
+请生成1个测试用例JSON：
+{{"case_id":"INV_{param_name.upper()[:8]}_002","title":"{param_name}类型错误测试","category":"invalid_eq","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"类型"}}}}]''',
+                            'context': {
+                                'method': method,
+                                'path': path,
+                                'summary': summary,
+                                'description': description,
+                                'response_fields': self._get_response_fields(response_schema)
+                            }
+                        })
+
+                    # 4. 边界值 - 数字类型参数
+                    if param_type in ['integer', 'number']:
+                        # 边界值命名: BND_PAGE_0 (参数名_值)
+                        boundary_val = 0
+                        case_id_bnd = f'BND_{param_name.upper()[:6]}_{boundary_val}'
+
+                        if is_body_param:
+                            test_body = body_example.copy()
+                            test_body[param_name] = boundary_val
+                            request_body_str = json_module.dumps(test_body, ensure_ascii=False)
+                            request_part = f'"body":{request_body_str}'
+                        else:
+                            request_part = f'"params":{{"{param_name}":{boundary_val}}}'
+
+                        entries.append({
+                            'case_id': case_id_bnd,
+                            'title': f'{param_name}边界值{boundary_val}测试',
+                            'description': f'{summary}接口，{param_name}={boundary_val}边界值测试',
+                            'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试参数: {param_name} ({param_type}, 必填)
+- 边界值: {boundary_val}
+- 描述: {p['desc'] or "无"}
+
+请生成1个测试用例JSON：
+{{"case_id":"{case_id_bnd}","title":"{param_name}={boundary_val}","category":"boundary","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":200,"expect_data_exists":true}}}}]''',
+                            'context': {
+                                'method': method,
+                                'path': path,
+                                'summary': summary,
+                                'description': description,
+                                'response_fields': self._get_response_fields(response_schema)
+                            }
+                        })
+
+                # 5. 可选参数 - 使用有效值
+                if not p['required']:
+                    param_val = example_val
+                    # 计算JSON中的参数值格式
+                    if param_type == 'string' and p['example']:
+                        json_param_val = f'"{param_val}"'
+                    else:
+                        json_param_val = str(param_val)
+
+                    is_body_param = param_in == 'body' and use_body
+
+                    if is_body_param:
+                        test_body = body_example.copy()
+                        test_body[param_name] = p['example'] if p['example'] else param_val
+                        request_body_str = json_module.dumps(test_body, ensure_ascii=False)
+                        request_part = f'"body":{request_body_str}'
+                    else:
+                        request_part = f'"params":{{"{param_name}":{json_param_val}}}'
+
+                    entries.append({
+                        'case_id': f'VEL_{param_name.upper()[:8]}_OPT',
+                        'title': f'{param_name}可选参数测试',
+                        'description': f'{summary}接口，{param_name}({param_type})可选参数使用有效值',
+                        'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试参数: {param_name} ({param_type}, 可选)
+- 使用有效值: {param_val}
+- 描述: {p['desc'] or "无"}
+
+请生成1个测试用例JSON：
+{{"case_id":"VEL_{param_name.upper()[:8]}_OPT","title":"{param_name}可选参数测试","category":"valid_eq","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":200,"expect_data_exists":true}}}}]''',
+                        'context': {
+                            'method': method,
+                            'path': path,
+                            'summary': summary,
+                            'description': description,
+                            'response_fields': self._get_response_fields(response_schema)
+                        }
+                    })
+
+                # 6. 枚举值测试
+                if enum_vals:
+                    for i, enum_val in enumerate(enum_vals):
+                        # 计算JSON中的参数值格式
+                        if isinstance(enum_val, (int, float)):
+                            json_enum_val = str(enum_val)
+                            json_expect_val = str(enum_val)
+                            # 枚举命名: ENU_PAGE_1 (参数名_值)
+                            case_id_enum = f'ENU_{param_name.upper()[:6]}_{enum_val}'
+                        else:
+                            json_enum_val = f'"{enum_val}"'
+                            json_expect_val = f'"{enum_val}"'
+                            case_id_enum = f'ENU_{param_name.upper()[:6]}_{enum_val}'
+
+                        is_body_param = param_in == 'body' and use_body
+
+                        if is_body_param:
+                            test_body = body_example.copy()
+                            test_body[param_name] = enum_val
+                            request_body_str = json_module.dumps(test_body, ensure_ascii=False)
+                            request_part = f'"body":{request_body_str}'
+                        else:
+                            request_part = f'"params":{{"{param_name}":{json_enum_val}}}'
+
+                        entries.append({
+                            'case_id': case_id_enum,
+                            'title': f'{param_name}枚举值{enum_val}测试',
+                            'description': f'{summary}接口，{param_name}({param_type})使用枚举值{enum_val}',
+                            'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试参数: {param_name} ({param_type})
+- 枚举值: {enum_val}
+- 描述: {p['desc'] or "无"}
+
+请生成1个测试用例JSON：
+{{"case_id":"{case_id_enum}","title":"{param_name}枚举值","category":"enum","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":200,"expect_data_exists":true}}}}]''',
+                            'context': {
+                                'method': method,
+                                'path': path,
+                                'summary': summary,
+                                'description': description,
+                                'response_fields': self._get_response_fields(response_schema)
+                            }
+                        })
+
+        # ===== POST/PUT/PATCH 的完整请求体测试 =====
+        if use_body:
+            # 7. 必填参数缺失测试
+            for p in body_params:
+                if p['required']:
+                    test_body = body_example.copy()
+                    del test_body[p['name']]
+                    request_body_str = json_module.dumps(test_body, ensure_ascii=False)
+                    request_part = f'"body":{request_body_str}'
+                    entries.append({
+                        'case_id': f'INV_MISSING_{p["name"].upper()[:6]}',
+                        'title': f'必填参数{p["name"]}缺失测试',
+                        'description': f'{summary}接口，缺失必填参数{p["name"]}',
+                        'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+- 必填参数: {", ".join([bp["name"] for bp in body_params if bp["required"]])}
+
+测试要求：
+- 测试场景: 缺失必填参数 {p['name']}
+- 其他必填参数使用有效值
+
+请生成1个测试用例JSON：
+{{"case_id":"INV_MISSING_{p["name"].upper()[:6]}","title":"必填参数{p["name"]}缺失测试","category":"invalid_eq","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"必填"}}}}]''',
+                        'context': {
+                            'method': method,
+                            'path': path,
+                            'summary': summary,
+                            'description': description,
+                            'response_fields': self._get_response_fields(response_schema)
+                        }
+                    })
+
+            # 8. 正常创建/更新测试（使用完整有效请求体）
+            entries.append({
+                'case_id': f'NOR_{method}_001',
+                'title': f'{summary}正常请求',
+                'description': f'{summary}接口，使用完整有效请求体',
+                'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+- 参数列表: {", ".join([f"{p['name']}({p['type']})" for p in body_params])}
+
+测试要求：
+- 测试场景: 正常请求
+- 所有参数使用有效值
+
+请生成1个测试用例JSON：
+{{"case_id":"NOR_{method}_001","title":"{summary}正常请求","category":"normal","request":{{"method":"{method}","url":"{full_url}","body":{body_json_str},"headers":{{}}}},"assertion":{{"expect_status":200,"expect_data_exists":true}}}}]''',
+                'context': {
+                    'method': method,
+                    'path': path,
+                    'summary': summary,
+                    'description': description,
+                    'response_fields': self._get_response_fields(response_schema)
+                }
+            })
+
+            # 9. 空请求体测试
+            entries.append({
+                'case_id': f'INV_EMPTY_001',
+                'title': f'{summary}空请求体测试',
+                'description': f'{summary}接口，请求体为空',
+                'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试场景: 空请求体
+- 不传递任何参数
+
+请生成1个测试用例JSON：
+{{"case_id":"INV_EMPTY_001","title":"{summary}空请求体","category":"invalid_eq","request":{{"method":"{method}","url":"{full_url}","body":{{}},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"参数"}}}}]''',
+                'context': {
+                    'method': method,
+                    'path': path,
+                    'summary': summary,
+                    'description': description,
+                    'response_fields': self._get_response_fields(response_schema)
+                }
+            })
+
+        # ===== 无参数的接口（认证等测试）=====
+        if not params_desc and method == 'GET':
+            # 正常无认证请求
+            entries.append({
+                'case_id': 'NOR_NOAUTH_001',
+                'title': f'{summary}无认证请求',
+                'description': f'{summary}接口，正常请求（无Authorization头）',
+                'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试场景: 不带认证请求
+- 不携带Authorization头
+
+请生成1个测试用例JSON：
+{{"case_id":"NOR_NOAUTH_001","title":"{summary}无认证","category":"normal","request":{{"method":"{method}","url":"{full_url}","params":{{}},"headers":{{}}}},"assertion":{{"expect_status":401,"expect_data_exists":false}}}}]''',
+                'context': {
+                    'method': method,
+                    'path': path,
+                    'summary': summary,
+                    'description': description,
+                    'response_fields': self._get_response_fields(response_schema)
+                }
+            })
+
+            # 正常带认证请求
+            entries.append({
+                'case_id': 'NOR_AUTH_001',
+                'title': f'{summary}带认证请求',
+                'description': f'{summary}接口，正常请求（带有效Authorization头）',
+                'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试场景: 带认证请求
+- 携带有效Authorization头: Bearer <token>
+
+请生成1个测试用例JSON：
+{{"case_id":"NOR_AUTH_001","title":"{summary}带认证","category":"normal","request":{{"method":"{method}","url":"{full_url}","params":{{}},"headers":{{"Authorization":"Bearer <token>"}}}},"assertion":{{"expect_status":200,"expect_data_exists":true}}}}]''',
+                'context': {
+                    'method': method,
+                    'path': path,
+                    'summary': summary,
+                    'description': description,
+                    'response_fields': self._get_response_fields(response_schema)
+                }
+            })
+
+            # 异常无效Token请求
+            entries.append({
+                'case_id': 'ABN_AUTH_001',
+                'title': f'{summary}无效Token请求',
+                'description': f'{summary}接口，异常请求（带无效Authorization头）',
+                'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试场景: 无效Token请求
+- 携带无效Authorization头: Bearer invalid_token
+
+请生成1个测试用例JSON：
+{{"case_id":"ABN_AUTH_001","title":"{summary}无效Token","category":"abnormal","request":{{"method":"{method}","url":"{full_url}","params":{{}},"headers":{{"Authorization":"Bearer invalid_token"}}}},"assertion":{{"expect_status":401,"expect_error_contains":"未授权"}}}}]''',
+                'context': {
+                    'method': method,
+                    'path': path,
+                    'summary': summary,
+                    'description': description,
+                    'response_fields': self._get_response_fields(response_schema)
+                }
+            })
+
+        return entries
+
+    def _get_response_fields(self, response_schema: Dict) -> List[str]:
+        """从响应schema中提取字段名列表"""
+        if not response_schema or not isinstance(response_schema, dict):
+            return []
+        fields = []
+        for field in response_schema.get('fields', []):
+            fields.append(field.get('name', ''))
+        return [f for f in fields if f]

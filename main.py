@@ -7,9 +7,10 @@
 
 import argparse
 import sys
-
-from src.config_loader import ConfigLoader
-from src.entry_validator import EntryValidator
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
 
 
 def main():
@@ -21,41 +22,24 @@ def main():
 入口模式:
   api_documents   从接口文档开始完整流程
   cleaned_data    从清洗数据开始（需 --input）
-  test_cases      从测试用例开始（需 --input）
-  test_results    从测试结果开始（需 --input）
 
 示例:
   python main.py --entry api_documents
-  python main.py --entry cleaned_data --input cleaned_data.json
-  python main.py --entry test_cases --input test_cases/test_cases.json
-  python main.py --entry test_results --input results.json
-
-定时任务:
-  python main.py scheduler start --mode daily
-  python main.py scheduler stop
-  python main.py scheduler status
-  python main.py scheduler run-now
+  python main.py --entry cleaned_data --input cleaned_data/接口.json
         """
     )
 
-    # 添加子命令解析器
-    subparsers = parser.add_subparsers(
-        dest='command',
-        description='可用命令'
-    )
-
-    # --entry 选项用于普通入口模式
     parser.add_argument(
         '--entry',
         type=str,
-        choices=['api_documents', 'cleaned_data', 'test_cases', 'test_results'],
+        choices=['api_documents', 'cleaned_data'],
         help='指定执行入口'
     )
 
     parser.add_argument(
         '--input',
         type=str,
-        help='指定输入文件（cleaned_data/test_cases/test_results 入口需要）'
+        help='指定输入文件（cleaned_data 入口需要）'
     )
 
     parser.add_argument(
@@ -64,58 +48,12 @@ def main():
         help='指定输出目录（可选）'
     )
 
-    # 添加 scheduler 子命令
-    add_scheduler_parser(subparsers)
-
     args = parser.parse_args()
 
-    if args.command == 'scheduler':
-        handle_scheduler(args)
-    elif args.entry:
+    if args.entry:
         handle_entry(args)
     else:
         parser.print_help()
-
-
-def add_scheduler_parser(subparsers):
-    """添加调度器子命令解析器
-
-    Args:
-        subparsers: 子命令解析器
-    """
-    scheduler_parser = subparsers.add_parser(
-        'scheduler',
-        help='定时任务调度器命令'
-    )
-
-    scheduler_subparsers = scheduler_parser.add_subparsers(
-        dest='subcommand',
-        help='调度器子命令'
-    )
-
-    # start 命令
-    start_parser = scheduler_subparsers.add_parser(
-        'start',
-        help='启动调度器'
-    )
-    start_parser.add_argument(
-        '--mode',
-        choices=['daily', 'weekly', 'custom'],
-        help='调度模式'
-    )
-    start_parser.add_argument(
-        '--schedule',
-        help='Cron 表达式（如 "0 2 * * *"）'
-    )
-
-    # stop 命令
-    scheduler_subparsers.add_parser('stop', help='停止调度器')
-
-    # status 命令
-    scheduler_subparsers.add_parser('status', help='查看调度器状态')
-
-    # run-now 命令
-    scheduler_subparsers.add_parser('run-now', help='立即执行一次任务')
 
 
 def handle_entry(args):
@@ -125,15 +63,13 @@ def handle_entry(args):
         args: 解析后的命令行参数
     """
     # 验证入口参数
-    validator = EntryValidator()
-    is_valid, error_msg = validator.validate(args.entry, args.input)
-
-    if not is_valid:
-        print(f"错误: {error_msg}")
+    if args.entry == 'cleaned_data' and not args.input:
+        print("错误: cleaned_data 入口需要指定 --input 参数")
         sys.exit(1)
 
     # 加载配置
     try:
+        from src.config_loader import ConfigLoader
         config = ConfigLoader()
         config.load()
     except FileNotFoundError as e:
@@ -147,14 +83,11 @@ def handle_entry(args):
     from src.llm_client import LLMClient
     llm_client = LLMClient(config)
 
-    # 获取跳过节点列表
-    skip_nodes = validator.get_skip_nodes(args.entry)
-
     # 执行入口逻辑
-    execute_from_entry(args.entry, args.input, args.output, config, llm_client, skip_nodes)
+    execute_from_entry(args.entry, args.input, args.output, config, llm_client)
 
 
-def execute_from_entry(entry_point: str, input_file: str, output_dir: str, config, llm_client, skip_nodes: list):
+def execute_from_entry(entry_point: str, input_file: str, output_dir: str, config, llm_client):
     """从指定入口开始执行
 
     Args:
@@ -163,256 +96,258 @@ def execute_from_entry(entry_point: str, input_file: str, output_dir: str, confi
         output_dir: 输出目录
         config: 配置加载器实例
         llm_client: LLM 客户端实例
-        skip_nodes: 需要跳过的节点列表
     """
     if entry_point == 'api_documents':
-        # 完整流程
-        execute_full_pipeline(config, llm_client, skip_nodes)
+        execute_full_pipeline(config, llm_client)
 
     elif entry_point == 'cleaned_data':
-        # 从清洗数据开始，跳过数据清洗和质量门禁
         print(f"从清洗数据开始: {input_file}")
-        print(f"跳过节点: {', '.join(skip_nodes) if skip_nodes else '无'}")
-
-        # 加载清洗数据
         cleaned_data = load_cleaned_data(input_file)
         if cleaned_data is None:
             sys.exit(1)
-
-        # 继续后续流程（测试用例生成、执行、报告）
-        execute_from_cleaned_data(cleaned_data, config, llm_client, skip_nodes, input_file)
-
-    elif entry_point == 'test_cases':
-        # 从测试用例开始，跳过数据清洗到测试用例生成
-        print(f"从测试用例开始: {input_file}")
-        print(f"跳过节点: {', '.join(skip_nodes) if skip_nodes else '无'}")
-
-        # 加载测试用例
-        test_cases = load_test_cases(input_file)
-        if test_cases is None:
-            sys.exit(1)
-
-        # 继续后续流程（测试执行、报告）
-        execute_from_test_cases(test_cases, config, llm_client, skip_nodes, input_file)
-
-    elif entry_point == 'test_results':
-        # 从测试结果开始，仅生成报告
-        print(f"从测试结果开始: {input_file}")
-        print(f"跳过节点: {', '.join(skip_nodes) if skip_nodes else '无'}")
-
-        # 加载测试结果
-        results = load_test_results(input_file)
-        if results is None:
-            sys.exit(1)
-
-        # 仅生成报告
-        generate_report(results, config, output_dir)
+        execute_from_cleaned_data(cleaned_data, config, llm_client, input_file)
 
 
-def execute_full_pipeline(config, llm_client, skip_nodes: list):
+def execute_full_pipeline(config, llm_client):
     """执行完整测试流程
 
     Args:
         config: 配置加载器实例
         llm_client: LLM 客户端实例
-        skip_nodes: 需要跳过的节点列表
     """
     from src.logger import get_logger, reset_logger
-    reset_logger()  # 重置日志实例，创建新的日志文件
+    reset_logger()
     logger = get_logger()
 
     print("开始执行完整测试流程")
     logger.log_phase("初始化", "开始执行完整测试流程")
 
-    # 节点1-2: 数据清洗 + 质量门禁
-    if 'data_cleaner' not in skip_nodes:
-        print("执行数据清洗...")
-        logger.log_phase("数据清洗", "开始数据清洗阶段")
-        from src.nodes.data_cleaner import DataCleaner
-        cleaned_data = DataCleaner(config, llm_client).run()
-        logger.log_data_operation(
-            operation="write",
-            data_type="cleaned_data",
-            count=len(cleaned_data) if cleaned_data else 0,
-            details={"output_count": len(cleaned_data) if cleaned_data else 0}
-        )
-    else:
-        print("跳过数据清洗")
-        logger.log_phase("数据清洗", "跳过数据清洗阶段")
-        cleaned_data = None
+    # 节点1: 数据清洗（生成包含 test_prompt_entries 的数据）
+    print("执行数据清洗...")
+    logger.log_phase("数据清洗", "开始数据清洗阶段")
+    from src.nodes.data_cleaner import DataCleaner
+    cleaned_interfaces = DataCleaner(config, llm_client).run()
 
-    if 'quality_gate' not in skip_nodes and cleaned_data is not None:
-        print("执行质量门禁检查...")
-        logger.log_phase("质量门禁", "开始数据清洗质量门禁检查")
-        from src.nodes.quality_gate import QualityGate
-        if not QualityGate(config, llm_client).check(cleaned_data):
-            print("错误: 数据清洗质量门禁未通过")
-            logger.log_error("质量门禁", "数据清洗质量门禁未通过")
-            sys.exit(1)
-        logger.log_phase("质量门禁", "数据清洗质量门禁通过")
+    if not cleaned_interfaces:
+        print("错误: 数据清洗失败")
+        logger.log_error("数据清洗", "数据清洗失败")
+        sys.exit(1)
 
-    # 节点3: 测试用例生成（综合生成器，自动去重）
-    if 'test_generator' not in skip_nodes:
-        print("执行测试用例生成（综合生成器）...")
-        logger.log_phase("测试用例生成", "开始生成测试用例")
-        from src.nodes.test_generator import TestGenerator
-        test_cases_result = TestGenerator(config, llm_client).run(cleaned_data or [])
-        # test_cases_result 是 {'test_cases': [...], 'source_file': 'xxx', 'result_files': ['cases_a.json', 'cases_b.json']}
-        test_cases = test_cases_result.get('test_cases', [])
-        test_source_file = test_cases_result.get('source_file', '')
-        test_result_files = test_cases_result.get('result_files', [])
-        logger.log_data_operation(
-            operation="write",
-            data_type="test_cases",
-            count=len(test_cases),
-            details={"result_files": test_result_files}
-        )
-    else:
-        print("跳过测试用例生成")
-        logger.log_phase("测试用例生成", "跳过测试用例生成阶段")
-        test_cases = []
-        test_source_file = ''
-        test_result_files = []
+    logger.log_data_operation(
+        operation="write",
+        data_type="cleaned_data",
+        count=len(cleaned_interfaces),
+        details={"output_count": len(cleaned_interfaces)}
+    )
 
-    # 节点3.5: 测试用例质量门禁
-    if 'case_quality_gate' not in skip_nodes and test_cases is not None:
-        print("执行测试用例质量门禁检查...")
-        logger.log_phase("测试用例质量门禁", "开始测试用例质量门禁检查")
-        from src.nodes.quality_gate import QualityGate
-        if not QualityGate(config, llm_client).check_test_cases(test_cases):
-            print("错误: 测试用例质量门禁未通过")
-            logger.log_error("质量门禁", "测试用例质量门禁未通过")
-            sys.exit(1)
-        logger.log_phase("测试用例质量门禁", "测试用例质量门禁通过")
+    # 为每个接口构建完整数据并继续流程
+    all_results = []
+    result_files = []  # 记录每个接口的结果文件
+    for interface in cleaned_interfaces:
+        # 构建完整数据（包含 interface 和 test_prompt_entries）
+        # test_prompt_entries 已在 data_cleaner 中生成，现在需要读取文件获取
+        endpoint_summary = interface.get('endpoint_summary', 'unknown')
+        summary_name = re.sub(r'[^\w\u4e00-\u9fff]', '', endpoint_summary)
+        summary_name = summary_name.replace(' ', '') if summary_name else 'unknown'
+        file_path = f"cleaned_data/cleaned_{summary_name}.json"
 
-    # 节点4: 测试执行
-    if 'test_executor' not in skip_nodes:
-        print("执行测试用例...")
-        logger.log_phase("测试执行", "开始执行测试用例")
-        from src.nodes.test_executor import TestExecutor
-        # 传递 result_files 以便为每个用例文件生成对应的结果文件
-        results = TestExecutor(config, llm_client).run(test_cases or [], test_source_file, test_result_files)
+        # 读取文件获取完整的 test_prompt_entries
+        with open(file_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
 
-        # 记录测试结果统计
-        if results and isinstance(results, dict) and 'results' in results:
-            test_results = results['results']
-            total = len(test_results)
-            passed = sum(1 for r in test_results if r.get('passed', False))
-            failed = total - passed
-            pass_rate = passed / total if total > 0 else 0
-            logger.log_test_result(
-                test_file=test_source_file or "combined",
-                total=total,
-                passed=passed,
-                failed=failed,
-                pass_rate=pass_rate
-            )
-    else:
-        print("跳过测试执行")
-        logger.log_phase("测试执行", "跳过测试执行阶段")
-        results = None
+        if isinstance(data, list) and len(data) > 0:
+            data = data[0]
 
-    # 节点5: 报告生成
+        if data:
+            file_results = execute_from_cleaned_data(data, config, llm_client, file_path)
+            if file_results:
+                all_results.extend(file_results)
+                # 保存每个接口的单独结果文件
+                results_file_path = save_interface_results(file_results, summary_name)
+                if results_file_path:
+                    result_files.append(results_file_path)
+
+    # 生成报告（每个接口单独报告）
     print("生成测试报告...")
     logger.log_phase("报告生成", "开始生成测试报告")
     from src.nodes.report_generator import ReportGenerator
-    # 从配置中获取默认 token 用于报告展示
+    from datetime import datetime, timezone
     default_token = config.auth_config.get('default_token') if hasattr(config, 'auth_config') else None
-    ReportGenerator(default_token=default_token).run(results or [])
+
+    # 生成统一的时间戳，确保一次测试只生成一个报告文件夹
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+
+    # 调用报告生成器，传入时间戳确保只生成一个报告
+    ReportGenerator(default_token=default_token).run(timestamp=timestamp)
 
     print("测试流程执行完成")
     logger.log_phase("完成", "测试流程执行完成")
     logger.log_summary()
 
 
-def execute_from_cleaned_data(cleaned_data, config, llm_client, skip_nodes: list, source_file: str = ''):
-    """从清洗数据开始执行后续流程
+def execute_from_cleaned_data(cleaned_data, config, llm_client, source_file: str = ''):
+    """从清洗数据开始执行后续流程（新架构）
+
+    流程：
+    1. 从cleaned_data获取接口信息和用例要求队列
+    2. 对每个用例要求：
+       - 开启新会话 → LLM生成测试用例 → 写入test_cases/
+       - 本地执行HTTP请求
+       - 同一会话继续 → LLM断言 → 写入test_results/
+    3. 返回所有测试结果
 
     Args:
-        cleaned_data: 清洗后的数据
+        cleaned_data: 清洗后的数据（包含 interface 和 test_prompt_entries）
         config: 配置加载器实例
-        llm_client: LLM 客户端实例
-        skip_nodes: 需要跳过的节点列表
-        source_file: 源数据文件路径（用于生成输出文件名）
+        llm_client: LLM客户端实例
+        source_file: 源数据文件路径
+
+    Returns:
+        测试结果列表
     """
-    print("继续执行后续流程...")
+    from src.logger import get_logger
+    logger = get_logger()
 
-    # 质量门禁检查
-    if 'quality_gate' not in skip_nodes:
-        print("执行质量门禁检查...")
-        from src.nodes.quality_gate import QualityGate
-        if not QualityGate(config, llm_client).check(cleaned_data):
-            print("错误: 数据清洗质量门禁未通过")
-            sys.exit(1)
+    if not cleaned_data:
+        print("错误: 无法加载清洗数据")
+        return []
 
-    # 测试用例生成
-    if 'test_generator' not in skip_nodes:
-        print("执行测试用例生成（综合生成器）...")
-        from src.nodes.test_generator import TestGenerator
-        test_cases_result = TestGenerator(config, llm_client).run(cleaned_data, source_file)
-        # test_cases_result 是 {'test_cases': [...], 'source_file': 'xxx', 'result_files': ['cases_a.json', 'cases_b.json']}
-        test_cases = test_cases_result.get('test_cases', []) if isinstance(test_cases_result, dict) else test_cases_result
-        test_result_files = test_cases_result.get('result_files', []) if isinstance(test_cases_result, dict) else []
-    else:
-        test_cases = None
-        test_result_files = []
+    # 获取接口信息
+    interface = cleaned_data.get('interface', {})
+    interface_summary = interface.get('endpoint_summary', 'unknown')
+    interface_name = interface_summary
 
-    # 测试用例质量门禁
-    if 'case_quality_gate' not in skip_nodes and test_cases is not None:
-        print("执行测试用例质量门禁检查...")
-        from src.nodes.quality_gate import QualityGate
-        if not QualityGate(config, llm_client).check_test_cases(test_cases):
-            print("错误: 测试用例质量门禁未通过")
-            sys.exit(1)
+    # 清理文件名
+    import re
+    safe_name = re.sub(r'[^\w\u4e00-\u9fff]', '', interface_summary)
+    safe_name = safe_name.replace(' ', '') if safe_name else 'unknown'
 
-    # 测试执行
-    if 'test_executor' not in skip_nodes:
-        print("执行测试用例...")
-        from src.nodes.test_executor import TestExecutor
-        results = TestExecutor(config, llm_client).run(test_cases or [], '', test_result_files)
-    else:
-        results = None
+    print(f"\n处理接口: {interface_name}")
+    print(f"  文件: {source_file}")
 
-    # 报告生成
-    if 'report_generator' not in skip_nodes:
-        print("生成测试报告...")
-        from src.nodes.report_generator import ReportGenerator
-        # 从配置中获取默认 token 用于报告展示
-        default_token = config.auth_config.get('default_token') if hasattr(config, 'auth_config') else None
-        ReportGenerator(default_token=default_token).run(results or [])
+    # 获取用例要求队列
+    test_prompt_entries = cleaned_data.get('test_prompt_entries', [])
+    if not test_prompt_entries:
+        print(f"警告: {interface_name} 没有测试提示词条目")
+        return []
 
-    print("测试流程执行完成")
+    print(f"  共有 {len(test_prompt_entries)} 个用例要求")
+
+    # 清理旧的测试用例和结果文件
+    cases_file = Path(f"test_cases/cases_{safe_name}.json")
+    results_file = Path(f"test_results/results_{safe_name}.json")
+    if cases_file.exists():
+        cases_file.unlink()
+        print(f"  已清除旧测试用例文件: {cases_file.name}")
+    if results_file.exists():
+        results_file.unlink()
+        print(f"  已清除旧测试结果文件: {results_file.name}")
+
+    # 使用新的测试用例生成器（支持并行）
+    from src.nodes.test_case_generator import TestCaseGenerator
+    generator = TestCaseGenerator(config, llm_client)
+
+    all_results = []
+
+    # 并行处理用例要求（保持顺序）
+    print(f"  开始并行执行 {len(test_prompt_entries)} 个测试...")
+    results = generator.process_entries_parallel(test_prompt_entries, safe_name, interface)
+
+    for i, result in enumerate(results, 1):
+        if result:
+            all_results.append(result)
+
+            # 记录测试结果统计
+            passed = result.get('assertion', {}).get('passed', False)
+            logger.log_test_result(
+                test_file=f"results_{safe_name}.json",
+                total=1,
+                passed=1 if passed else 0,
+                failed=0 if passed else 1,
+                pass_rate=1.0 if passed else 0.0
+            )
+        else:
+            # 生成失败的结果
+            entry = test_prompt_entries[i - 1]
+            failed_result = {
+                'case_id': entry.get('case_id', f'FAILED_{i}'),
+                'title': entry.get('title', '未知'),
+                'category': entry.get('category', ''),
+                'description': entry.get('description', ''),
+                'request': {},
+                'http_result': {
+                    'status_code': None,
+                    'response': None,
+                    'elapsed_ms': 0,
+                    'success': False
+                },
+                'assertion': {
+                    'passed': False,
+                    'reason': '测试用例生成失败',
+                    'actual_result': '未能生成测试用例'
+                },
+                'executed_at': datetime.now(timezone.utc).isoformat() + 'Z'
+            }
+            all_results.append(failed_result)
+
+    # 打印统计
+    total = len(all_results)
+    passed = sum(1 for r in all_results if r.get('assertion', {}).get('passed', False))
+    failed = total - passed
+    pass_rate = passed / total if total > 0 else 0
+
+    print(f"\n  接口[{interface_name}]测试完成:")
+    print(f"    总数: {total}")
+    print(f"    通过: {passed}")
+    print(f"    失败: {failed}")
+    print(f"    通过率: {pass_rate*100:.1f}%")
+
+    return all_results
 
 
-def execute_from_test_cases(test_cases, config, llm_client, skip_nodes: list, test_source_file: str = ''):
-    """从测试用例开始执行后续流程
+def save_interface_results(results: list, interface_name: str) -> str:
+    """保存单个接口的测试结果到文件
 
     Args:
-        test_cases: 测试用例列表
-        config: 配置加载器实例
-        llm_client: LLM 客户端实例
-        skip_nodes: 需要跳过的节点列表
-        test_source_file: 测试用例源文件路径
+        results: 测试结果列表
+        interface_name: 接口名称（用于文件名）
+
+    Returns:
+        结果文件路径，失败返回 None
     """
-    print("继续执行后续流程...")
+    from datetime import datetime, timezone
+    try:
+        # 生成摘要
+        total = len(results)
+        passed = sum(1 for r in results if r.get('assertion', {}).get('passed', False))
+        failed = total - passed
+        pass_rate = round(passed / total * 100, 2) if total > 0 else 0
 
-    # 测试执行
-    if 'test_executor' not in skip_nodes:
-        print("执行测试用例...")
-        from src.nodes.test_executor import TestExecutor
-        results = TestExecutor(config, llm_client).run(test_cases, test_source_file, [])
-    else:
-        results = None
+        summary = {
+            'total': total,
+            'passed': passed,
+            'failed': failed,
+            'pass_rate': pass_rate
+        }
 
-    # 报告生成
-    if 'report_generator' not in skip_nodes:
-        print("生成测试报告...")
-        from src.nodes.report_generator import ReportGenerator
-        # 从配置中获取默认 token 用于报告展示
-        default_token = config.auth_config.get('default_token') if hasattr(config, 'auth_config') else None
-        ReportGenerator(default_token=default_token).run(results or [])
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
-    print("测试流程执行完成")
+        output_data = {
+            'results': results,
+            'summary': summary,
+            'generated_at': datetime.now(timezone.utc).isoformat() + 'Z',
+            'timestamp': timestamp,
+        }
+
+        output_file = Path(f"test_results/results_{interface_name}.json")
+        with open(output_file, 'w', encoding='utf-8') as f:
+            json.dump(output_data, f, ensure_ascii=False, indent=2)
+
+        print(f"  结果保存: {output_file}")
+        return str(output_file)
+    except Exception as e:
+        print(f"  保存结果失败: {e}")
+        return None
 
 
 def load_cleaned_data(input_file: str):
@@ -424,7 +359,6 @@ def load_cleaned_data(input_file: str):
     Returns:
         清洗后的数据，失败返回 None
     """
-    import json
     try:
         with open(input_file, 'r', encoding='utf-8') as f:
             return json.load(f)
@@ -433,72 +367,25 @@ def load_cleaned_data(input_file: str):
         return None
 
 
-def load_test_cases(input_file: str):
-    """加载测试用例
+def load_cleaned_data_file(file_path: str) -> dict:
+    """加载单个清洗数据文件
 
     Args:
-        input_file: 测试用例文件路径
+        file_path: 文件路径
 
     Returns:
-        测试用例列表，失败返回 None
+        包含 interface 和 test_prompt_entries 的数据
     """
-    import json
     try:
-        with open(input_file, 'r', encoding='utf-8') as f:
-            return json.load(f)
+        with open(file_path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            # 如果是数组，取第一个元素
+            if isinstance(data, list) and len(data) > 0:
+                return data[0]
+            return data
     except Exception as e:
-        print(f"错误: 加载测试用例失败: {e}")
+        print(f"错误: 加载清洗数据文件失败: {e}")
         return None
-
-
-def load_test_results(input_file: str):
-    """加载测试结果
-
-    Args:
-        input_file: 测试结果文件路径
-
-    Returns:
-        测试结果列表，失败返回 None
-    """
-    import json
-    try:
-        with open(input_file, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    except Exception as e:
-        print(f"错误: 加载测试结果失败: {e}")
-        return None
-
-
-def generate_report(results, config, output_dir: str):
-    """生成测试报告
-
-    Args:
-        results: 测试结果
-        config: 配置加载器实例
-        output_dir: 输出目录
-    """
-    from src.nodes.report_generator import ReportGenerator
-    # 从配置中获取默认 token 用于报告展示
-    default_token = config.auth_config.get('default_token') if hasattr(config, 'auth_config') else None
-    ReportGenerator(default_token=default_token).run(results or [])
-
-
-def handle_scheduler(args):
-    """处理调度器命令
-
-    Args:
-        args: 解析后的命令行参数
-    """
-    # 调度器命令由 scheduler 子模块处理
-    try:
-        from scheduler.cli import handle_scheduler_command
-        handle_scheduler_command(args)
-    except ImportError as e:
-        print(f"错误: 调度器模块导入失败: {e}")
-        sys.exit(1)
-    except Exception as e:
-        print(f"错误: 调度器执行失败: {e}")
-        sys.exit(1)
 
 
 if __name__ == '__main__':

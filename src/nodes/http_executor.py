@@ -45,16 +45,26 @@ class HTTPExecutor:
         """执行单个 HTTP 请求
 
         Args:
-            test_step: 测试步骤，包含 action 字段描述 HTTP 请求
+            test_step: 测试步骤，可以是：
+                      - 包含 action 字段的字典（旧格式，action 为字符串）
+                      - 包含 method/url/params/headers 的字典（新格式）
             base_url: 基础 URL（可选，用于补全相对路径）
 
         Returns:
             执行结果字典，包含 success、status_code、headers、body、duration_ms、error
         """
-        action = test_step.get('action', '')
-
-        # 解析 HTTP 请求信息
-        method, url, headers, body = self._parse_action(action)
+        # 判断是新格式还是旧格式
+        if 'action' in test_step and isinstance(test_step.get('action'), str):
+            # 旧格式：action 为字符串
+            action = test_step.get('action', '')
+            method, url, headers, body = self._parse_action(action)
+        else:
+            # 新格式：直接包含 method/url/params/headers
+            request = test_step if 'method' in test_step else test_step.get('request', {})
+            method = request.get('method', 'GET')
+            url = request.get('url', '')
+            headers = request.get('headers', {})
+            body = request.get('body') or request.get('params', {})
 
         # 构建完整 URL
         if base_url and url and not url.startswith('http'):
@@ -62,6 +72,9 @@ class HTTPExecutor:
 
         # 构建请求头
         request_headers = self._build_headers(headers)
+
+        # 替换 <token> 占位符为真实 token
+        request_headers = self._replace_token_placeholder(request_headers)
 
         # 发送请求并记录时间
         start_time = time.time()
@@ -118,6 +131,27 @@ class HTTPExecutor:
                         body = body_text
 
         return method, url, headers, body
+
+    def _replace_token_placeholder(self, headers: Dict[str, str]) -> Dict[str, str]:
+        """替换请求头中的 <token> 占位符为真实 token
+
+        Args:
+            headers: 请求头字典
+
+        Returns:
+            替换后的请求头字典
+        """
+        if not headers or not self.default_token:
+            return headers
+
+        result = {}
+        for key, value in headers.items():
+            # 替换 <token> 占位符
+            if isinstance(value, str) and '<token>' in value:
+                value = value.replace('<token>', self.default_token)
+            result[key] = value
+
+        return result
 
     def _build_headers(self, custom_headers: Dict[str, str]) -> Dict[str, str]:
         """构建 HTTP 请求头

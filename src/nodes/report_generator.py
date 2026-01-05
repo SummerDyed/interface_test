@@ -65,20 +65,28 @@ class ReportGenerator:
         self.converter = AllureConverter()
         self.default_token = default_token
 
-    def run(self, test_results: Dict[str, Any] = None) -> None:
+    def run(self, test_results: Dict[str, Any] = None, timestamp: str = None) -> None:
         """生成测试报告
 
         Args:
             test_results: 测试结果数据（可选，如果不传则从结果目录读取）
+            timestamp: 时间戳（可选，如果不传则使用当前时间）
         """
         print("开始生成测试报告...")
 
         # 确保结果目录存在
         self.results_dir.mkdir(parents=True, exist_ok=True)
 
-        # 生成时间戳（用于文件夹命名）
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        # 使用传入的时间戳或生成新的
+        if timestamp is None:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         report_output_dir = self.reports_dir / f"report_{timestamp}"
+
+        # 如果传入的是列表（新格式：test_case_generator 返回的结果列表）
+        if test_results and isinstance(test_results, list):
+            # 新格式：直接使用传入的结果列表生成报告
+            self._generate_from_results_list(test_results, report_output_dir, timestamp)
+            return
 
         # 获取所有结果文件
         result_files = list(self.results_dir.glob("results_*.json"))
@@ -141,8 +149,24 @@ class ReportGenerator:
         with open(result_file, 'r', encoding='utf-8') as f:
             test_results = json.load(f)
 
-        summary = test_results.get('summary', {})
-        results = test_results.get('results', [])
+        # 支持两种格式：字典 {summary, results} 或直接列表
+        if isinstance(test_results, dict):
+            summary = test_results.get('summary', {})
+            results = test_results.get('results', [])
+        else:
+            # 直接列表格式，计算摘要
+            results = test_results if isinstance(test_results, list) else []
+            passed = sum(1 for r in results if r.get('assertion', {}).get('passed', False))
+            total = len(results)
+            summary = {
+                'total': total,
+                'passed': passed,
+                'failed': total - passed,
+                'pass_rate': round(passed / total * 100, 2) if total > 0 else 0
+            }
+
+        # 转换新格式结果为报告期望格式
+        results = self._convert_results_format(results)
 
         # 从结果文件名提取核心名称
         report_name = result_file.name.replace('results_', '').replace('.json', '')
@@ -158,6 +182,69 @@ class ReportGenerator:
         self._update_latest_link(latest_link, report_output_dir)
 
         print(f"    报告已生成: {report_output_dir / f'report_{report_name}.html'}")
+
+    def _convert_results_format(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """将新格式结果转换为报告期望的格式
+
+        新格式: {case_id, title, request, http_result, assertion}
+        报告格式: {case_id, title, passed, failure_reason, step_results}
+
+        Args:
+            results: 新格式结果列表
+
+        Returns:
+            转换后的结果列表
+        """
+        converted = []
+        for result in results:
+            http_result = result.get('http_result', {})
+            assertion = result.get('assertion', {})
+
+            # 构建 step_results（兼容旧格式）
+            step_results = []
+
+            # 如果有 http_result，添加 request step
+            if http_result:
+                request = result.get('request', {})
+
+                # 解析响应体
+                response_body = http_result.get('response', '')
+                if isinstance(response_body, str):
+                    try:
+                        response_body = json.loads(response_body)
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+
+                step_results.append({
+                    'step': 'request',
+                    'execution': {
+                        'url': request.get('url', ''),
+                        'method': request.get('method', 'GET'),
+                        'headers': request.get('headers', {}),
+                        'params': request.get('params', {}),
+                        'body': request.get('body', {}),
+                        'duration_ms': http_result.get('elapsed_ms', 0),
+                        'status_code': http_result.get('status_code'),
+                        'response_body': response_body
+                    },
+                    'analysis': {
+                        'passed': assertion.get('passed', False),
+                        'reason': assertion.get('reason', ''),
+                        'actual_result': assertion.get('actual_result', '')
+                    }
+                })
+
+            # 构建转换后的结果
+            converted_result = {
+                'case_id': result.get('case_id', 'N/A'),
+                'title': result.get('title', 'N/A'),
+                'passed': assertion.get('passed', False),
+                'failure_reason': assertion.get('reason', '') if not assertion.get('passed', True) else '',
+                'step_results': step_results
+            }
+            converted.append(converted_result)
+
+        return converted
 
     def _generate_from_data(self, test_results: Dict[str, Any], timestamp: str = None) -> None:
         """从传入数据生成报告
@@ -194,6 +281,90 @@ class ReportGenerator:
 
         print(f"测试报告已生成: {report_output_dir}")
 
+    def _generate_from_results_list(self, results_list: List[Dict[str, Any]], report_output_dir: Path, timestamp: str = None) -> None:
+        """从结果列表生成报告（新格式）
+
+        Args:
+            results_list: 测试结果列表
+            report_output_dir: 报告输出目录
+            timestamp: 时间戳
+        """
+        if timestamp is None:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+        report_output_dir.mkdir(parents=True, exist_ok=True)
+
+        # 从结果中提取接口名称作为报告文件名
+        # 优先使用 title 字段，如果 title 包含接口名则提取
+        report_name = "test_results"
+        if results_list:
+            first_result = results_list[0]
+            title = first_result.get('title', '')
+            if title:
+                # 从标题提取接口名称（如 "查询家庭成员列表无认证" -> "查询家庭成员列表"）
+                import re
+                # 移除测试类型后缀（如 "无认证"、"带认证"等）
+                clean_title = re.sub(r'(无认证|带认证|有效值测试|空值测试|类型错误测试|边界值测试|缺失测试|正常请求|空请求体|无效Token)$', '', title)
+                if clean_title:
+                    safe_name = re.sub(r'[^\w\u4e00-\u9fff]', '', clean_title)
+                    safe_name = safe_name.replace(' ', '') if safe_name else 'test_results'
+                    report_name = safe_name
+
+        # 计算汇总统计
+        total = len(results_list)
+        passed = sum(1 for r in results_list if r.get('assertion', {}).get('passed', False))
+        failed = total - passed
+        pass_rate = round(passed / total * 100, 2) if total > 0 else 0
+
+        summary = {
+            'total': total,
+            'passed': passed,
+            'failed': failed,
+            'pass_rate': pass_rate
+        }
+
+        # 转换结果列表为报告格式
+        results = []
+        for result in results_list:
+            # 从新格式转换为报告期望的格式
+            assertion = result.get('assertion', {})
+            http_result = result.get('http_result', {})
+
+            converted = {
+                'case_id': result.get('case_id', 'N/A'),
+                'title': result.get('title', 'N/A'),
+                'passed': assertion.get('passed', False),
+                'failure_reason': assertion.get('reason', ''),
+                'step_results': [
+                    {
+                        'step': 'request',
+                        'execution': {
+                            'url': result.get('request', {}).get('url', ''),
+                            'method': result.get('request', {}).get('method', 'GET'),
+                            'headers': result.get('request', {}).get('headers', {}),
+                            'params': result.get('request', {}).get('params', {}),
+                            'body': result.get('request', {}).get('body', {}),
+                            'duration_ms': http_result.get('elapsed_ms', 0),
+                            'status_code': http_result.get('status_code'),
+                            'response_body': http_result.get('response')
+                        },
+                        'analysis': {
+                            'passed': assertion.get('passed', False),
+                            'reason': assertion.get('reason', ''),
+                            'actual_result': assertion.get('actual_result', '')
+                        }
+                    }
+                ]
+            }
+            results.append(converted)
+
+        # 生成报告
+        self._build_and_save_report(summary, results, report_output_dir, report_name)
+        self._update_latest_link(self.reports_dir / "latest", report_output_dir)
+
+        print(f"测试报告已生成: {report_output_dir / f'report_{report_name}.html'}")
+        print(f"  总数: {total}, 通过: {passed}, 失败: {failed}, 通过率: {pass_rate}%")
+
     def _build_combined_report(
         self,
         all_data: List[Dict[str, Any]],
@@ -221,6 +392,8 @@ class ReportGenerator:
             file_name = data['file_name']
             results = data['results']
             summary = data['summary']
+            # 转换新格式结果为报告期望格式
+            results = self._convert_results_format(results)
             self._build_and_save_report(summary, results, report_output_dir, file_name)
 
         # 更新 latest 链接
@@ -546,7 +719,7 @@ class ReportGenerator:
             HTML 内容
         """
         total = summary.get('total', 0)
-        passed = summary.get('passed', 0)
+        summary_passed = summary.get('passed', 0)  # 使用不同的变量名避免遮蔽
         failed = summary.get('failed', 0)
         pass_rate = summary.get('pass_rate', 0)
 
@@ -564,8 +737,8 @@ class ReportGenerator:
                     break
 
             # 根据通过状态和状态码确定样式类
-            passed = result.get('passed')
-            if passed:
+            result_passed = result.get('passed')
+            if result_passed:
                 status_class = "passed"
                 bg_class = "bg-passed"
             else:
@@ -576,7 +749,7 @@ class ReportGenerator:
                     status_class = "failed"
                     bg_class = "bg-failed"
 
-            status_text = "通过" if passed else "失败"
+            status_text = "通过" if result_passed else "失败"
             case_id = result.get('case_id', 'N/A')
             title = result.get('title', 'N/A')
             failure_reason = result.get('failure_reason', '')
@@ -1164,7 +1337,7 @@ class ReportGenerator:
                 <h2>{report_name}</h2>
                 <div class="sidebar-stats">
                     <span class="sidebar-stat">{total}个用例</span>
-                    <span class="sidebar-stat passed">{passed}通过</span>
+                    <span class="sidebar-stat passed">{summary_passed}通过</span>
                     <span class="sidebar-stat failed">{failed}失败</span>
                 </div>
             </div>
@@ -1186,7 +1359,7 @@ class ReportGenerator:
                             <div class="label">总数</div>
                         </div>
                         <div class="stat passed">
-                            <div class="number">{passed}</div>
+                            <div class="number">{summary_passed}</div>
                             <div class="label">通过</div>
                         </div>
                         <div class="stat failed">
