@@ -10,6 +10,27 @@ from pathlib import Path
 from typing import Any, Dict
 
 
+def _resolve_env_vars(obj: Any) -> Any:
+    """递归解析环境变量
+
+    遍历配置对象，将 ${VAR} 格式的字符串替换为环境变量值。
+
+    Args:
+        obj: 要处理的对象（dict、list 或其他类型）
+
+    Returns:
+        处理后的对象
+    """
+    if isinstance(obj, dict):
+        return {k: _resolve_env_vars(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_resolve_env_vars(item) for item in obj]
+    if isinstance(obj, str) and obj.startswith("${") and obj.endswith("}"):
+        env_key = obj[2:-1]
+        return os.getenv(env_key, "")
+    return obj
+
+
 class ConfigLoader:
     """配置加载器
 
@@ -222,3 +243,62 @@ class ConfigLoader:
         param_config = self.parameter_defaults
         constraints = param_config.get('parameter_constraints', {})
         return constraints.get(param_name, {})
+
+    def get_server_url(self, doc_path: str = '') -> str:
+        """根据 API 文档路径获取对应的服务 URL
+
+        通过目录名映射到服务，返回该服务的 URL
+
+        Args:
+            doc_path: API 文档路径，如 "api_documents/user/xxx.json"
+
+        Returns:
+            服务 URL，如果未找到映射返回空字符串
+        """
+        services = self._config.get('test_server', {}).get('services', {})
+        mapping = self._config.get('test_server', {}).get('directory_mapping', {})
+
+        # 如果没有配置 services，返回空
+        if not services:
+            return self._config.get('test_server', {}).get('url', '')
+
+        # 从路径提取目录名
+        if doc_path:
+            parent_name = Path(doc_path).parent.name
+            service_name = mapping.get(parent_name, mapping.get('default', ''))
+        else:
+            service_name = mapping.get('default', '')
+
+        if service_name and service_name in services:
+            return services[service_name].get('url', '')
+
+        return ''
+
+    def get_server_token(self, doc_path: str = '') -> str:
+        """根据 API 文档路径获取对应的服务 Token
+
+        通过目录名映射到服务，返回该服务的 Token
+
+        Args:
+            doc_path: API 文档路径，如 "api_documents/user/xxx.json"
+
+        Returns:
+            服务 Token，如果未找到映射返回默认 Token
+        """
+        services = self._config.get('test_server', {}).get('services', {})
+        mapping = self._config.get('test_server', {}).get('directory_mapping', {})
+
+        # 从路径提取目录名
+        if doc_path:
+            parent_name = Path(doc_path).parent.name
+            service_name = mapping.get(parent_name, mapping.get('default', ''))
+        else:
+            service_name = mapping.get('default', '')
+
+        if service_name and service_name in services:
+            token = services[service_name].get('token', '')
+            if token:
+                return token
+
+        # 返回默认 Token
+        return self.auth_config.get('default_token', '')

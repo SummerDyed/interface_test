@@ -48,6 +48,12 @@ def main():
         help='指定输出目录（可选）'
     )
 
+    parser.add_argument(
+        '--force',
+        action='store_true',
+        help='强制重新测试所有接口（跳过增量检查）'
+    )
+
     args = parser.parse_args()
 
     if args.entry:
@@ -84,10 +90,10 @@ def handle_entry(args):
     llm_client = LLMClient(config)
 
     # 执行入口逻辑
-    execute_from_entry(args.entry, args.input, args.output, config, llm_client)
+    execute_from_entry(args.entry, args.input, args.output, config, llm_client, force=args.force)
 
 
-def execute_from_entry(entry_point: str, input_file: str, output_dir: str, config, llm_client):
+def execute_from_entry(entry_point: str, input_file: str, output_dir: str, config, llm_client, force: bool = False):
     """从指定入口开始执行
 
     Args:
@@ -96,9 +102,10 @@ def execute_from_entry(entry_point: str, input_file: str, output_dir: str, confi
         output_dir: 输出目录
         config: 配置加载器实例
         llm_client: LLM 客户端实例
+        force: 是否强制重新测试所有接口
     """
     if entry_point == 'api_documents':
-        execute_full_pipeline(config, llm_client)
+        execute_full_pipeline(config, llm_client, force=force)
 
     elif entry_point == 'cleaned_data':
         print(f"从清洗数据开始: {input_file}")
@@ -108,12 +115,13 @@ def execute_from_entry(entry_point: str, input_file: str, output_dir: str, confi
         execute_from_cleaned_data(cleaned_data, config, llm_client, input_file)
 
 
-def execute_full_pipeline(config, llm_client):
+def execute_full_pipeline(config, llm_client, force: bool = False):
     """执行完整测试流程
 
     Args:
         config: 配置加载器实例
         llm_client: LLM 客户端实例
+        force: 是否强制重新测试所有接口
     """
     from src.logger import get_logger, reset_logger
     reset_logger()
@@ -121,6 +129,10 @@ def execute_full_pipeline(config, llm_client):
 
     print("开始执行完整测试流程")
     logger.log_phase("初始化", "开始执行完整测试流程")
+
+    # 获取已测试的接口列表（增量执行）
+    tested_interfaces = get_tested_interfaces() if not force else set()
+    print(f"已测试接口数量: {len(tested_interfaces)}")
 
     # 节点1: 数据清洗（生成包含 test_prompt_entries 的数据）
     print("执行数据清洗...")
@@ -143,12 +155,24 @@ def execute_full_pipeline(config, llm_client):
     # 为每个接口构建完整数据并继续流程
     all_results = []
     result_files = []  # 记录每个接口的结果文件
+    new_count = 0
+    skip_count = 0
+
     for interface in cleaned_interfaces:
         # 构建完整数据（包含 interface 和 test_prompt_entries）
         # test_prompt_entries 已在 data_cleaner 中生成，现在需要读取文件获取
         endpoint_summary = interface.get('endpoint_summary', 'unknown')
         summary_name = re.sub(r'[^\w\u4e00-\u9fff]', '', endpoint_summary)
         summary_name = summary_name.replace(' ', '') if summary_name else 'unknown'
+
+        # 增量执行：检查接口是否已测试
+        if summary_name in tested_interfaces:
+            print(f"\n跳过已测试接口: {endpoint_summary}")
+            skip_count += 1
+            continue
+
+        new_count += 1
+        print(f"\n[{new_count}] 发现新接口: {endpoint_summary}")
         file_path = f"cleaned_data/cleaned_{summary_name}.json"
 
         # 读取文件获取完整的 test_prompt_entries
@@ -183,6 +207,12 @@ def execute_full_pipeline(config, llm_client):
     print("测试流程执行完成")
     logger.log_phase("完成", "测试流程执行完成")
     logger.log_summary()
+
+    # 打印增量执行统计
+    print(f"\n增量执行统计:")
+    print(f"  新测试接口: {new_count}")
+    print(f"  跳过接口: {skip_count}")
+    print(f"  已测试接口: {len(tested_interfaces)}")
 
 
 def execute_from_cleaned_data(cleaned_data, config, llm_client, source_file: str = ''):
@@ -251,7 +281,7 @@ def execute_from_cleaned_data(cleaned_data, config, llm_client, source_file: str
 
     # 并行处理用例要求（保持顺序）
     print(f"  开始并行执行 {len(test_prompt_entries)} 个测试...")
-    results = generator.process_entries_parallel(test_prompt_entries, safe_name, interface)
+    results = generator.process_entries_parallel(test_prompt_entries, safe_name, interface, source_file)
 
     for i, result in enumerate(results, 1):
         if result:
@@ -386,6 +416,31 @@ def load_cleaned_data_file(file_path: str) -> dict:
     except Exception as e:
         print(f"错误: 加载清洗数据文件失败: {e}")
         return None
+
+
+def get_tested_interfaces() -> set:
+    """获取已测试的接口列表
+
+    通过检查 test_results 目录下的结果文件来确定哪些接口已经测试过
+
+    Returns:
+        已测试的接口名称集合
+    """
+    tested = set()
+    results_dir = Path("test_results")
+
+    if not results_dir.exists():
+        return tested
+
+    # 遍历结果文件
+    for file_path in results_dir.glob("results_*.json"):
+        # 提取接口名称（去掉 "results_" 前缀和 ".json" 后缀）
+        interface_name = file_path.stem  # results_xxx -> xxx
+        if interface_name.startswith("results_"):
+            name = interface_name[8:]  # 去掉 "results_"
+            tested.add(name)
+
+    return tested
 
 
 if __name__ == '__main__':

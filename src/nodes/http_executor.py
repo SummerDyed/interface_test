@@ -7,6 +7,7 @@ HTTP 请求执行器模块
 import json
 import re
 import time
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 import requests
@@ -40,7 +41,7 @@ class HTTPExecutor:
         self.timeout = config.get('test', {}).get('http_timeout', 30)
 
     def execute_request(
-        self, test_step: Dict[str, Any], base_url: str = ""
+        self, test_step: Dict[str, Any], base_url: str = "", doc_path: str = ""
     ) -> Dict[str, Any]:
         """执行单个 HTTP 请求
 
@@ -49,6 +50,7 @@ class HTTPExecutor:
                       - 包含 action 字段的字典（旧格式，action 为字符串）
                       - 包含 method/url/params/headers 的字典（新格式）
             base_url: 基础 URL（可选，用于补全相对路径）
+            doc_path: 文档路径（可选，用于获取对应服务的 token）
 
         Returns:
             执行结果字典，包含 success、status_code、headers、body、duration_ms、error
@@ -70,11 +72,11 @@ class HTTPExecutor:
         if base_url and url and not url.startswith('http'):
             url = base_url.rstrip('/') + url
 
-        # 构建请求头
-        request_headers = self._build_headers(headers)
+        # 获取对应的 token（根据文档路径确定服务）
+        token = self._get_token(doc_path)
 
-        # 替换 <token> 占位符为真实 token
-        request_headers = self._replace_token_placeholder(request_headers)
+        # 构建请求头（已包含 token 占位符替换）
+        request_headers = self._build_headers(headers, token)
 
         # 发送请求并记录时间
         start_time = time.time()
@@ -83,6 +85,34 @@ class HTTPExecutor:
 
         result['duration_ms'] = duration_ms
         return result
+
+    def _get_token(self, doc_path: str) -> str:
+        """根据文档路径获取对应服务的 token
+
+        通过目录名映射到服务，再获取该服务的 token
+
+        Args:
+            doc_path: API 文档路径，如 "api_documents/user/查询家庭成员详情_OpenAPI.json"
+
+        Returns:
+            该服务对应的 token，如果未配置则使用默认 token
+        """
+        services = self.config.get('test_server', {}).get('services', {})
+        mapping = self.config.get('test_server', {}).get('directory_mapping', {})
+
+        if not services or not doc_path:
+            return self.default_token
+
+        # 从路径提取目录名
+        parent_name = Path(doc_path).parent.name
+        service_name = mapping.get(parent_name, mapping.get('default', ''))
+
+        if service_name and service_name in services:
+            token = services[service_name].get('token', '')
+            if token:
+                return token
+
+        return self.default_token
 
     def _parse_action(self, action: str) -> Tuple[str, str, Dict[str, str], Optional[Any]]:
         """解析 action 字符串中的 HTTP 请求信息
@@ -132,32 +162,12 @@ class HTTPExecutor:
 
         return method, url, headers, body
 
-    def _replace_token_placeholder(self, headers: Dict[str, str]) -> Dict[str, str]:
-        """替换请求头中的 <token> 占位符为真实 token
-
-        Args:
-            headers: 请求头字典
-
-        Returns:
-            替换后的请求头字典
-        """
-        if not headers or not self.default_token:
-            return headers
-
-        result = {}
-        for key, value in headers.items():
-            # 替换 <token> 占位符
-            if isinstance(value, str) and '<token>' in value:
-                value = value.replace('<token>', self.default_token)
-            result[key] = value
-
-        return result
-
-    def _build_headers(self, custom_headers: Dict[str, str]) -> Dict[str, str]:
+    def _build_headers(self, custom_headers: Dict[str, str], token: str = '') -> Dict[str, str]:
         """构建 HTTP 请求头
 
         Args:
             custom_headers: 自定义请求头
+            token: 认证 Token（优先使用）
 
         Returns:
             完整的请求头字典
@@ -167,13 +177,25 @@ class HTTPExecutor:
             'Accept': 'application/json',
         }
 
-        # 添加认证 Token
-        if self.default_token:
-            headers[self.token_header] = f"{self.token_prefix}{self.default_token}"
+        # 添加认证 Token（优先使用传入的 token，其次使用默认 token）
+        auth_token = token or self.default_token
+        if auth_token:
+            headers[self.token_header] = f"{self.token_prefix}{auth_token}"
 
-        # 合并自定义 Header
+        # 合并自定义 Header，但处理 Authorization 占位符
         if custom_headers:
-            headers.update(custom_headers)
+            for key, value in custom_headers.items():
+                # 如果自定义 header 包含 Authorization 占位符，用正确的 token 替换
+                if key == self.token_header and isinstance(value, str):
+                    # 替换各种占位符格式
+                    if '<token>' in value or '<valid_token>' in value or '{{auth_token}}' in value:
+                        value = value.replace('<token>', auth_token)
+                        value = value.replace('<valid_token>', auth_token)
+                        value = value.replace('{{auth_token}}', auth_token)
+                    # 处理 "Bearer token" 格式
+                    elif value == 'Bearer token':
+                        value = f'Bearer {auth_token}'
+                headers[key] = value
 
         return headers
 

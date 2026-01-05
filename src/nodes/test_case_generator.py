@@ -59,7 +59,8 @@ class TestCaseGenerator:
         self,
         entry: Dict[str, Any],
         interface_summary: str,
-        interface_context: Dict[str, Any]
+        interface_context: Dict[str, Any],
+        file_path: str = ''
     ) -> Optional[Dict[str, Any]]:
         """处理单个用例要求条目
 
@@ -72,6 +73,7 @@ class TestCaseGenerator:
             entry: 用例要求条目（包含case_id, title, description, prompt, context）
             interface_summary: 接口概要名称（用于文件名）
             interface_context: 接口上下文（包含method, path, summary等）
+            file_path: API文档路径（用于获取对应服务的token）
 
         Returns:
             测试结果，包含执行信息和断言结果，失败返回None
@@ -97,7 +99,7 @@ class TestCaseGenerator:
         self._save_test_case(test_case, interface_summary, case_id)
 
         # ===== 步骤2: 本地执行HTTP请求 =====
-        http_result = self._execute_request(test_case)
+        http_result = self._execute_request(test_case, file_path)
         print(f"    执行完成: status={http_result.get('status_code')}, elapsed={http_result.get('elapsed_ms')}ms")
 
         # ===== 步骤3: LLM断言（同一会话继续）=====
@@ -116,7 +118,8 @@ class TestCaseGenerator:
         self,
         entries: List[Dict[str, Any]],
         interface_summary: str,
-        interface_context: Dict[str, Any]
+        interface_context: Dict[str, Any],
+        file_path: str = ''
     ) -> List[Optional[Dict[str, Any]]]:
         """并行处理多个用例要求（保持顺序）
 
@@ -126,6 +129,7 @@ class TestCaseGenerator:
             entries: 用例要求条目列表
             interface_summary: 接口概要名称（用于文件名）
             interface_context: 接口上下文
+            file_path: API文档路径（用于获取对应服务的token）
 
         Returns:
             测试结果列表（按输入顺序）
@@ -139,7 +143,7 @@ class TestCaseGenerator:
             """处理单个条目（在线程中执行）"""
             idx, entry = args
             try:
-                result = self.process_entry(entry, interface_summary, interface_context)
+                result = self.process_entry(entry, interface_summary, interface_context, file_path)
                 return idx, result
             except Exception as e:
                 print(f"    处理异常: {e}")
@@ -293,11 +297,12 @@ class TestCaseGenerator:
         fixed = re.sub(key_pattern, r'"\1":', json_str)
         return fixed
 
-    def _execute_request(self, test_case: Dict) -> Dict[str, Any]:
+    def _execute_request(self, test_case: Dict, file_path: str = '') -> Dict[str, Any]:
         """执行HTTP请求
 
         Args:
             test_case: 测试用例
+            file_path: API文档路径（用于获取对应服务的token）
 
         Returns:
             HTTP执行结果
@@ -322,7 +327,13 @@ class TestCaseGenerator:
             else:
                 request_data['params'] = params
 
-            result = self.http_executor.execute_request(request_data)
+            # 获取基础URL（根据文档路径确定服务）
+            base_url = ''
+            if hasattr(self.config, 'get_server_url') and file_path:
+                base_url = self.config.get_server_url(file_path)
+
+            # 执行请求，传递文档路径以获取正确的token
+            result = self.http_executor.execute_request(request_data, base_url=base_url, doc_path=file_path)
 
             # 转换响应格式
             response_body = result.get('body', '')

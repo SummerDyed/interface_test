@@ -13,6 +13,26 @@ auth:
   token_prefix: 'Bearer '
 test_server:
   url: http://120.79.173.8:8201/maiban-user
+  # 多服务配置
+  services:
+    maiban-user:
+      url: http://120.79.173.8:8201/maiban-user
+      token: ${MAIBAN_USER_TOKEN}
+    maiban-nurse:
+      url: http://120.79.173.8:8201/maiban-nurse
+      token: ${MAIBAN_NURSE_TOKEN}
+    maiban-auth:
+      url: http://120.79.173.8:8201/maiban-auth
+      token: ${MAIBAN_AUTH_TOKEN}
+    maiban-admin:
+      url: http://120.79.173.8:8201/maiban-admin
+      token: ${MAIBAN_ADMIN_TOKEN}
+  # 目录到服务映射
+  directory_mapping:
+    user: maiban-user
+    nurse: maiban-nurse
+    auth: maiban-auth
+    admin: maiban-admin
 database:
   enabled: true
   type: mysql
