@@ -418,6 +418,7 @@ class DataCleaner:
                         'tags': tags,
                         'category': category,
                         'filename': file_path.name,
+                        'source_file': str(file_path),  # 保存原始文档完整路径
                         'file_type': file_type,
                         'file_hash': file_hash,
                         'document_format': 'openapi',
@@ -619,6 +620,7 @@ class DataCleaner:
         timestamp = datetime.now(timezone.utc).isoformat()
         for interface in interfaces:
             interface['filename'] = file_path.name
+            interface['source_file'] = str(file_path)  # 保存原始文档完整路径
             interface['file_type'] = file_type
             interface['file_hash'] = file_hash
             interface['document_format'] = document_format

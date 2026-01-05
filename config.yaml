@@ -17,16 +17,16 @@ test_server:
   services:
     maiban-user:
       url: http://120.79.173.8:8201/maiban-user
-      token: ${MAIBAN_USER_TOKEN}
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiZXNUZW9KVFEyZHE5cjNFdU54UUlZNGlKTUgxejdhOVAifQ.VnMOSiGBYC_d1rK8tD82Ls8sQefFjwih9L2hT-4hpYQ
     maiban-nurse:
       url: http://120.79.173.8:8201/maiban-nurse
-      token: ${MAIBAN_NURSE_TOKEN}
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoibGhDcGt0RjZtalZoaU5Fc2F4RkIzQXBKZ01nTEp1ZDMifQ.hNmeXQ16Zk-gxv5amu9f1YmwE7b_xu-k25u8hXLx75A
     maiban-auth:
       url: http://120.79.173.8:8201/maiban-auth
       token: ${MAIBAN_AUTH_TOKEN}
     maiban-admin:
       url: http://120.79.173.8:8201/maiban-admin
-      token: ${MAIBAN_ADMIN_TOKEN}
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjMsInJuU3RyIjoialg3MDZMYnhRQkFYbUx0dXJGdWFtbU9yR1dvT25ESXYifQ.ObGnuLuFxNMyEGngDkrpfRMRn8sRVD9GktPVQ9NNvDg
   # 目录到服务映射
   directory_mapping:
     user: maiban-user

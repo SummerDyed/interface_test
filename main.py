@@ -252,6 +252,17 @@ def execute_from_cleaned_data(cleaned_data, config, llm_client, source_file: str
     safe_name = re.sub(r'[^\w\u4e00-\u9fff]', '', interface_summary)
     safe_name = safe_name.replace(' ', '') if safe_name else 'unknown'
 
+    # 优先使用 cleaned_data 中的 source_file（原始API文档路径）
+    # source_file 可能在顶层（LLM处理路径）或 interface 中（直接解析路径）
+    doc_source_file = cleaned_data.get('source_file', '')
+    if not doc_source_file:
+        # 尝试从 interface 中获取
+        interface_source_file = interface.get('source_file', '')
+        if interface_source_file:
+            doc_source_file = interface_source_file
+    if doc_source_file:
+        source_file = doc_source_file
+
     print(f"\n处理接口: {interface_name}")
     print(f"  文件: {source_file}")
 
