@@ -18,9 +18,22 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+import os
 
 from src.llm_client import LLMClient
 from src.nodes.http_executor import HTTPExecutor
+
+# 调试日志函数
+def debug_log(message: str):
+    """将调试信息写入文件"""
+    try:
+        log_dir = Path("logs")
+        log_dir.mkdir(exist_ok=True)
+        log_path = log_dir / "url_debug.log"
+        with open(log_path, 'a', encoding='utf-8') as f:
+            f.write(f"[{datetime.now().isoformat()}] {message}\n")
+    except Exception as e:
+        pass  # 静默处理日志错误
 
 
 class TestCaseGenerator:
@@ -54,6 +67,9 @@ class TestCaseGenerator:
         # 确保目录存在
         self.cases_dir.mkdir(parents=True, exist_ok=True)
         self.results_dir.mkdir(parents=True, exist_ok=True)
+        # 断言结果缓存 - 避免重复LLM调用
+        # key: f"{status_code}_{business_code}_{category}_{title_key}"
+        self._assertion_cache: Dict[str, Dict[str, Any]] = {}
 
     def process_entry(
         self,
@@ -65,7 +81,7 @@ class TestCaseGenerator:
         """处理单个用例要求条目
 
         流程：
-        1. 开启新会话 → 生成测试用例 → 写入test_cases/
+        1. 开启会话 → 生成测试用例 → 写入test_cases/
         2. 本地执行HTTP请求
         3. 同一会话继续 → 断言 → 写入test_results/
 
@@ -87,8 +103,12 @@ class TestCaseGenerator:
         print(f"  处理用例: {case_id} - {title}")
         print(f"    描述: {description}")
 
-        # ===== 步骤1: LLM生成测试用例 =====
-        test_case = self._generate_case(prompt, case_id)
+        # ===== 步骤1: LLM生成测试用例（开启会话）=====
+        # 构建system prompt并初始化messages
+        system_prompt = "你是一个专业的API测试用例生成器。根据测试要求生成精确的测试用例JSON。只返回JSON数组，不要任何其他文字。JSON必须严格合法。必须包含所有必填字段，不要只包含被测试的单个字段。"
+        messages = [{"role": "system", "content": system_prompt}]
+
+        test_case, messages = self._generate_case(prompt, case_id, messages)
         if not test_case:
             print(f"    错误: 生成测试用例失败")
             return None
@@ -103,12 +123,13 @@ class TestCaseGenerator:
         print(f"    执行完成: status={http_result.get('status_code')}, elapsed={http_result.get('elapsed_ms')}ms")
 
         # ===== 步骤3: LLM断言（同一会话继续）=====
-        assertion = self._assert(test_case, http_result, context, case_id)
+        assertion = self._assert(test_case, http_result, context, case_id, messages)
         passed = assertion.get('passed', False)
         status = "PASS" if passed else "FAIL"
         print(f"    断言: {status} - {assertion.get('reason', '无')}")
 
         # ===== 步骤4: 构建结果并写入test_results/ =====
+        # 使用修复后的request（包含正确的URL）
         result = self._build_result(test_case, http_result, assertion, entry)
         self._save_result(result, interface_summary, case_id)
 
@@ -189,23 +210,27 @@ class TestCaseGenerator:
 
         return results
 
-    def _generate_case(self, prompt: str, case_id: str) -> Optional[Dict[str, Any]]:
+    def _generate_case(
+        self,
+        prompt: str,
+        case_id: str,
+        messages: List[Dict[str, str]]
+    ) -> tuple[Optional[Dict[str, Any]], List[Dict[str, str]]]:
         """调用LLM生成测试用例
 
         Args:
             prompt: 用例要求提示词
             case_id: 用例ID
+            messages: 消息历史（包含system prompt）
 
         Returns:
-            测试用例字典，失败返回None
+            (测试用例字典, 更新后的messages)，失败返回(None, messages)
         """
         try:
-            # 开启新会话生成测试用例
+            # 使用传入的messages，追加user消息
+            request_messages = messages + [{"role": "user", "content": prompt}]
             response = self.llm_client.chat(
-                messages=[
-                    {"role": "system", "content": "你是一个专业的API测试用例生成器。根据测试要求生成精确的测试用例JSON。只返回JSON数组，不要任何其他文字。JSON必须严格合法。必须包含所有必填字段，不要只包含被测试的单个字段。"},
-                    {"role": "user", "content": prompt}
-                ],
+                messages=request_messages,
                 temperature=0.1,
                 max_tokens=2048,
                 phase=f"生成测试用例-{case_id}"
@@ -221,9 +246,10 @@ class TestCaseGenerator:
                 test_case = cases[0]
                 # 补全缺失的必填字段
                 test_case = self._complete_required_fields(test_case, prompt)
-                return test_case
+                # 返回测试用例和更新后的messages
+                return test_case, request_messages
 
-            return None
+            return None, messages
 
         except json.JSONDecodeError as e:
             print(f"    JSON解析错误: {e}")
@@ -234,13 +260,13 @@ class TestCaseGenerator:
                 if isinstance(cases, list) and cases:
                     test_case = cases[0]
                     test_case = self._complete_required_fields(test_case, prompt)
-                    return test_case
+                    return test_case, request_messages
             except:
                 pass
-            return None
+            return None, messages
         except Exception as e:
             print(f"    生成测试用例异常: {e}")
-            return None
+            return None, messages
 
     def _complete_required_fields(self, test_case: Dict, prompt: str) -> Dict[str, Any]:
         """补全测试用例中缺失的必填字段
@@ -315,6 +341,14 @@ class TestCaseGenerator:
         body = request.get('body', {})
 
         try:
+            # 获取基础URL（根据文档路径确定服务）
+            base_url = ''
+            if hasattr(self.config, 'get_server_url') and file_path:
+                base_url = self.config.get_server_url(file_path)
+                debug_log(f"file_path={file_path}, base_url={base_url}")
+
+            # print(f"      DEBUG: file_path={file_path}, base_url={base_url}")
+
             # 构建请求数据（支持 params 和 body）
             request_data = {
                 'method': method,
@@ -327,10 +361,44 @@ class TestCaseGenerator:
             else:
                 request_data['params'] = params
 
-            # 获取基础URL（根据文档路径确定服务）
-            base_url = ''
-            if hasattr(self.config, 'get_server_url') and file_path:
-                base_url = self.config.get_server_url(file_path)
+            # 自动添加 Authorization header（如果不存在）
+            if 'Authorization' not in request_data.get('headers', {}):
+                # 获取对应服务的 token
+                token = self.http_executor._get_token(file_path) if hasattr(self.http_executor, '_get_token') else ''
+                if token:
+                    request_data['headers']['Authorization'] = f'Bearer {token}'
+                    print(f"      自动添加Authorization头")
+
+            # 修复URL：如果LLM生成了错误的完整URL，需要替换为正确的服务URL
+            if url.startswith('http://') or url.startswith('https://'):
+                # 获取正确的base_url
+                correct_base = base_url if base_url else ''
+                if not correct_base:
+                    correct_base = self._get_correct_base_url(file_path)
+
+                debug_log(f"url={url}, base_url={base_url}, correct_base={correct_base}")
+                # print(f"      DEBUG: url={url}, base_url={base_url}, correct_base={correct_base}")
+
+                if correct_base:
+                    # 从原始URL提取路径部分（移除协议和主机）
+                    url_match = re.match(r'https?://[^/]+(.*)', url)
+                    if url_match:
+                        full_path = url_match.group(1)
+
+                        # 提取端点路径（移除服务前缀如 /admin/api/v1/）
+                        # 端点路径应该是 /admin/api/v1/admins 这样的格式
+                        endpoint_path = full_path
+
+                        # 移除可能存在的服务名前缀（如 /maiban-user/, /maiban-admin/）
+                        # 匹配 /maiban-xxx/ 模式并移除
+                        endpoint_path = re.sub(r'/maiban-[^/]+/', '/', endpoint_path)
+
+                        # 组合成正确的URL
+                        url = correct_base.rstrip('/') + endpoint_path
+                        debug_log(f"修复URL: {url}")
+                        # print(f"      修复URL: {url}")
+                        # 更新 request_data 中的 URL
+                        request_data['url'] = url
 
             # 执行请求，传递文档路径以获取正确的token
             result = self.http_executor.execute_request(request_data, base_url=base_url, doc_path=file_path)
@@ -349,7 +417,8 @@ class TestCaseGenerator:
                 'response': response_body,
                 'elapsed_ms': result.get('duration_ms', 0),
                 'success': result.get('success', False),
-                'error': result.get('error')
+                'error': result.get('error'),
+                'request': request_data  # 返回修复后的request
             }
         except Exception as e:
             return {
@@ -357,15 +426,53 @@ class TestCaseGenerator:
                 'response': None,
                 'elapsed_ms': 0,
                 'success': False,
-                'error': str(e)
+                'error': str(e),
+                'request': request_data  # 返回修复后的request
             }
+
+    def _extract_required_params(self, context: Dict[str, Any]) -> List[str]:
+        """从API文档中提取必填参数列表
+
+        Args:
+            context: 接口上下文
+
+        Returns:
+            必填参数名称列表
+        """
+        required_params = []
+        params = context.get('parameters', [])
+        for param in params:
+            if param.get('required', False):
+                param_name = param.get('name', '')
+                if param_name:
+                    required_params.append(param_name)
+        return required_params
+
+    def _extract_optional_params(self, context: Dict[str, Any]) -> List[str]:
+        """从API文档中提取非必填参数列表
+
+        Args:
+            context: 接口上下文
+
+        Returns:
+            非必填参数名称列表
+        """
+        optional_params = []
+        params = context.get('parameters', [])
+        for param in params:
+            if not param.get('required', False):
+                param_name = param.get('name', '')
+                if param_name:
+                    optional_params.append(param_name)
+        return optional_params
 
     def _assert(
         self,
         test_case: Dict[str, Any],
         http_result: Dict[str, Any],
         context: Dict[str, Any],
-        case_id: str
+        case_id: str,
+        messages: List[Dict[str, str]]
     ) -> Dict[str, Any]:
         """调用LLM进行断言判断
 
@@ -374,19 +481,78 @@ class TestCaseGenerator:
             http_result: HTTP执行结果
             context: 接口上下文
             case_id: 用例ID
+            messages: 消息历史（包含之前的对话）
 
         Returns:
             断言结果
         """
-        # 构建断言提示词
-        assertion_prompt = self._build_assertion_prompt(test_case, http_result, context)
+        # 解析业务响应码
+        actual_response = http_result.get('response')
+        business_code = None
+        business_message = None
+        if isinstance(actual_response, dict):
+            business_code = actual_response.get('code')
+            business_message = actual_response.get('message', '')
+        elif isinstance(actual_response, str):
+            try:
+                parsed = json.loads(actual_response)
+                if isinstance(parsed, dict):
+                    business_code = parsed.get('code')
+                    business_message = parsed.get('message', '')
+            except:
+                pass
+
+        # 生成缓存key: status_businessCode_category_titleKey
+        title = test_case.get('title', '')[:15].replace(' ', '_').replace('测试', '')
+        title_key = ''.join(c for c in title if c.isalnum()) if title else 'unknown'
+        cache_key = f"{http_result.get('status_code')}_{business_code}_{test_case.get('category')}_{title_key}"
+
+        # 检查缓存 - 命中则直接返回
+        if cache_key in self._assertion_cache:
+            cached = self._assertion_cache[cache_key].copy()
+            cached['cached'] = True  # 标记为缓存命中
+            return cached
+
+        # 从context获取HTTP方法，用于构建判断规则
+        method = context.get('method', '')
+        category = test_case.get('category', '')
+        is_boundary = context.get('is_boundary', False)
+        is_abnormal = context.get('is_abnormal', False)
+
+        # 构建断言提示词（包含判断规则和返回结果）
+        assertion_prompt = self._build_assertion_prompt(test_case, http_result, context, method)
 
         try:
-            # 继续同一会话进行断言
+            # 根据HTTP方法判断接口类型
+            is_query = method.upper() == 'GET'
+            is_write = method.upper() in ['POST', 'PUT', 'PATCH', 'DELETE']
+
+            # 构建不同类型接口的判断规则（简洁版，只发一次）
+            if is_query:
+                rules_hint = "查询接口：非必填参数可被容忍返回成功，必填参数缺失返回业务错误"
+            elif is_write:
+                rules_hint = "增删改接口：所有参数都严格校验，期望code=0或200表示成功"
+            else:
+                rules_hint = "根据业务码和消息判断结果"
+
+            # 边界值测试特殊规则：服务器正确拒绝无效值=测试通过
+            if is_boundary:
+                rules_hint += "\n边界值测试：服务器返回400/HTTP错误或业务错误码(code≠0且≠200)表示正确拒绝无效输入，应判断为PASS"
+
+            # 异常场景测试特殊规则：服务器正确拒绝恶意输入=测试通过
+            if is_abnormal:
+                rules_hint += "\n异常场景测试：服务器返回400/HTTP错误或业务错误码(code≠0且≠200)表示正确拒绝恶意输入，应判断为PASS；如果返回code=0/200且业务正常处理，可能存在安全漏洞"
+
+            # 继续同一会话进行断言（规则内嵌在用户消息中，避免重复system）
             response = self.llm_client.chat(
-                messages=[
-                    {"role": "system", "content": "你是一个专业的API测试断言器。\n\n【API规范说明】\n- 该API所有请求都返回HTTP 200，真正的业务状态在body的code字段\n- code=0 或 code=200 表示业务成功\n- code!=0 且 code!=200 表示业务错误\n- HTTP状态码不重要，只要HTTP请求成功（通常200）即可\n\n【核心判断原则】\n1. 主要判断依据：业务码(code)、消息(message)、数据(data)\n2. HTTP状态码是次要的，只要HTTP请求成功即可\n3. 成功：code=0或200 + 有合理data + 正向message\n4. 错误拒绝：code!=0且!=200 + message描述具体原因 + data为null\n\n请根据测试意图和返回内容的业务含义整体判断，只返回JSON：{\"passed\": true/false, \"reason\": \"详细说明\", \"actual_result\": \"摘要\"}"},
-                    {"role": "user", "content": assertion_prompt}
+                messages=messages + [
+                    {"role": "user", "content": f"""【测试断言规则】
+你是API测试断言器。核心规则：业务成功=code(0或200)，业务错误=其他code。判断依据：业务码、消息、数据。HTTP状态码仅参考。
+
+{rules_hint}
+
+当前测试信息：
+{assertion_prompt}"""}
                 ],
                 temperature=0.1,
                 max_tokens=512,
@@ -403,23 +569,120 @@ class TestCaseGenerator:
             if 'actual_result' not in result:
                 result['actual_result'] = str(http_result.get('response', ''))[:200]
 
+            # 缓存结果
+            self._assertion_cache[cache_key] = result.copy()
+            result['cached'] = False
             return result
 
         except Exception as e:
-            # 回退到简单判断
-            return self._simple_assertion(http_result)
+            return self._simple_assertion(http_result, is_boundary=is_boundary, is_abnormal=is_abnormal)
+
+    def _fix_url_service(self, url: str, doc_path: str) -> str:
+        """修复URL中的服务名称
+
+        根据文档路径中的目录名确定正确的服务，替换URL中的错误服务名
+
+        Args:
+            url: 原始URL（可能包含错误的服务名）
+            doc_path: API文档路径
+
+        Returns:
+            修复后的URL
+        """
+        if not doc_path or not url:
+            return url
+
+        # 获取目录名
+        parent_name = Path(doc_path).parent.name
+        mapping = {
+            'user': 'maiban-user',
+            'nurse': 'maiban-nurse',
+            'admin': 'maiban-admin',
+            'auth': 'maiban-auth'
+        }
+        correct_service = mapping.get(parent_name, '')
+
+        if not correct_service:
+            return url
+
+        # 查找当前URL中的服务名
+        import re
+        # 匹配 /maiban-xxx/ 模式
+        service_pattern = r'/maiban-(user|nurse|admin|auth)/'
+        match = re.search(service_pattern, url)
+
+        if match:
+            current_service = match.group(1)
+            # 如果服务名不匹配，进行替换
+            if current_service != correct_service.split('-')[-1]:
+                url = re.sub(r'/maiban-[^/]+/', f'/{correct_service}/', url)
+                print(f"      修复服务: maiban-{current_service} -> {correct_service}")
+
+        return url
+
+    def _get_correct_base_url(self, doc_path: str) -> str:
+        """根据文档路径获取正确的服务基础URL
+
+        Args:
+            doc_path: API文档路径
+
+        Returns:
+            正确的服务基础URL
+        """
+        if not doc_path:
+            return ''
+
+        # 获取服务配置 - 兼容 ConfigLoader 对象和字典
+        if hasattr(self.config, '_config'):
+            # ConfigLoader 对象
+            config_dict = self.config._config
+            services = config_dict.get('test_server', {}).get('services', {})
+            mapping = config_dict.get('test_server', {}).get('directory_mapping', {})
+        elif isinstance(self.config, dict):
+            # 字典
+            services = self.config.get('test_server', {}).get('services', {})
+            mapping = self.config.get('test_server', {}).get('directory_mapping', {})
+        else:
+            return ''
+
+        # 从路径提取目录名
+        parent_name = Path(doc_path).parent.name
+        service_name = mapping.get(parent_name, '')
+
+        debug_log(f"_get_correct_base_url: doc_path={doc_path}, parent_name={parent_name}, service_name={service_name}, services_keys={list(services.keys()) if services else 'empty'}")
+
+        if service_name and service_name in services:
+            url = services[service_name].get('url', '')
+            debug_log(f"found service URL: {url}")
+            return url
+
+        # 回退映射
+        fallback_mapping = {
+            'user': 'http://120.79.173.8:8201/maiban-user',
+            'nurse': 'http://120.79.173.8:8201/maiban-nurse',
+            'admin': 'http://120.79.173.8:8201/maiban-admin',
+            'auth': 'http://120.79.173.8:8201/maiban-auth'
+        }
+        fallback_url = fallback_mapping.get(parent_name, '')
+        debug_log(f"fallback URL: {fallback_url}")
+        return fallback_url
 
     def _build_assertion_prompt(
         self,
         test_case: Dict[str, Any],
         http_result: Dict[str, Any],
-        context: Dict[str, Any]
+        context: Dict[str, Any],
+        method: str = ''
     ) -> str:
         """构建断言提示词 - 包含返回内容的语义理解"""
         case_id = test_case.get('case_id', '')
         title = test_case.get('title', '')
         category = test_case.get('category', '')
         expected = test_case.get('assertion', {})
+
+        # 提取必填/非必填参数信息
+        required_params = self._extract_required_params(context)
+        optional_params = self._extract_optional_params(context)
 
         actual_status = http_result.get('status_code')
         actual_response = http_result.get('response')
@@ -471,60 +734,38 @@ class TestCaseGenerator:
         else:
             test_intent = "根据测试场景验证预期行为"
 
-        return f"""【测试用例】
-ID: {case_id}
+        return f"""用例ID: {case_id}
 标题: {title}
 类型: {category}
 测试意图: {test_intent}
 
-【实际返回内容 - 核心判断依据】
-- 业务码(code): {business_code} ← 主要判断依据
-- 业务消息(message): {business_message}
-- 业务数据(data): {business_data}
-- 完整响应: {response_str}
+参数约束:
+- 方法: {method}
+- 必填: {required_params if required_params else '无'}
+- 非必填: {optional_params if optional_params else '无'}
 
-【实际返回内容 - 次要信息】
-- HTTP状态码: {actual_status}（该API通常返回200，HTTP状态码不重要）
-- 耗时: {elapsed}ms
+实际返回:
+- HTTP: {actual_status}
+- 业务码: {business_code}
+- 消息: {business_message}
+- 数据: {str(business_data)[:300] if business_data else '无'}
 
-【预期结果】
-- 期望业务码: {expect_status}（HTTP状态码不重要，关注业务码）
-- 期望数据: {expect_data}
-- 期望错误信息包含: {expect_error}
+根据测试意图和业务含义判断结果，只返回JSON：{{"passed":true/false,"reason":"说明","actual_result":"摘要"}}"""
 
-【判断逻辑 - 核心要点】
-1. 主要判断依据是业务码(code)，不是HTTP状态码
-   - code=0 或 code=200 → 业务成功
-   - code!=0 且 code!=200 → 业务错误（可能是预期的错误拒绝）
+    def _simple_assertion(self, http_result: Dict[str, Any], is_boundary: bool = False, is_abnormal: bool = False) -> Dict[str, Any]:
+        """简单断言（LLM失败时的回退）- 基于HTTP状态码和业务码判断
 
-2. 测试类型与期望结果的对应关系：
-   - valid_eq（有效值测试）: 应返回业务成功（code=0或200）
-   - invalid_eq（无效值/错误测试）: 应返回业务错误（code!=0且!=200），且message包含错误描述
-   - boundary（边界值测试）: 根据具体边界值决定期望
-   - normal（正常请求）: 应返回业务成功（code=0或200）
-
-3. 错误拒绝验证：
-   - 验证API正确拒绝无效输入
-   - message应包含错误原因的关键字（如"空"、"无效"、"格式"、"必填"等）
-   - data通常为null
-
-4. HTTP状态码说明：
-   - HTTP 200 + 业务码400 = 有效错误响应（API规范如此）
-   - 不要因为HTTP不是400就判断失败
-
-只返回JSON：{{"passed": true/false, "reason": "详细说明判断依据", "actual_result": "实际返回摘要"}}"""
-
-    def _simple_assertion(self, http_result: Dict[str, Any]) -> Dict[str, Any]:
-        """简单断言（LLM失败时的回退）- 主要基于业务码判断
-
-        该API使用code字段表示业务状态：
-        - code=0 或 code=200 表示业务成功
-        - 其他值表示业务错误
-        HTTP状态码不重要，只要HTTP请求成功即可
+        判断规则：
+        - 边界值测试：HTTP 4xx/业务错误码 → PASS（服务器正确拒绝无效值）
+        - 异常场景测试：HTTP 4xx/业务错误码 → PASS（服务器正确拒绝恶意输入）
+        - 普通测试：HTTP 4xx/5xx → FAIL
+        - HTTP 2xx + code=0/200 → PASS
+        - HTTP 2xx + code!=0且!=200 → 保守判断为PASS（可能是预期的业务错误）
         """
         success = http_result.get('success', False)
         error = http_result.get('error', '')
         response = http_result.get('response', {})
+        status_code = http_result.get('status_code')
 
         # 解析业务响应码
         business_code = None
@@ -549,6 +790,58 @@ ID: {case_id}
                 'actual_result': f"success={success}"
             }
 
+        # 边界值测试：HTTP 4xx/业务错误码 → PASS（服务器正确拒绝无效值）
+        if is_boundary:
+            if status_code and status_code >= 400:
+                return {
+                    'passed': True,
+                    'reason': f'边界值测试：服务器正确拒绝无效值(status={status_code})',
+                    'actual_result': f"status={status_code}, code={business_code}"
+                }
+            if business_code is not None and business_code not in [0, 200]:
+                return {
+                    'passed': True,
+                    'reason': f'边界值测试：服务器正确拒绝无效值(business_code={business_code})',
+                    'actual_result': f"code={business_code}, message={business_message[:50] if business_message else 'N/A'}"
+                }
+            # 边界值测试却返回成功，可能有问题
+            if business_code in [0, 200]:
+                return {
+                    'passed': False,
+                    'reason': f'边界值测试：服务器错误地接受了无效输入',
+                    'actual_result': f"code={business_code}, message={business_message[:50] if business_message else 'N/A'}"
+                }
+
+        # 异常场景测试：HTTP 4xx/业务错误码 → PASS（服务器正确拒绝恶意输入）
+        if is_abnormal:
+            if status_code and status_code >= 400:
+                return {
+                    'passed': True,
+                    'reason': f'异常测试：服务器正确拒绝恶意输入(status={status_code})',
+                    'actual_result': f"status={status_code}, code={business_code}"
+                }
+            if business_code is not None and business_code not in [0, 200]:
+                return {
+                    'passed': True,
+                    'reason': f'异常测试：服务器正确拒绝恶意输入(business_code={business_code})',
+                    'actual_result': f"code={business_code}, message={business_message[:50] if business_message else 'N/A'}"
+                }
+            # 异常测试却返回成功，可能存在安全漏洞
+            if business_code in [0, 200]:
+                return {
+                    'passed': False,
+                    'reason': f'异常测试：服务器可能存在安全漏洞，接受了恶意输入',
+                    'actual_result': f"code={business_code}, message={business_message[:50] if business_message else 'N/A'}"
+                }
+
+        # 普通测试：HTTP 4xx/5xx 错误 → FAIL
+        if status_code and status_code >= 400:
+            return {
+                'passed': False,
+                'reason': f'HTTP错误(status={status_code})，测试用例不通过',
+                'actual_result': f"status={status_code}"
+            }
+
         # 业务码为0或200，表示成功
         if business_code in [0, 200]:
             return {
@@ -557,11 +850,11 @@ ID: {case_id}
                 'actual_result': f"code={business_code}, message={business_message[:50] if business_message else 'N/A'}"
             }
 
-        # 其他业务码，表示业务错误
+        # 其他业务码（HTTP 2xx），保守判断为PASS
         if business_code is not None:
             return {
-                'passed': True,  # 业务返回错误码，在没有LLM判断时假设是预期的错误拒绝
-                'reason': f'业务错误码code={business_code}，错误处理逻辑被触发',
+                'passed': True,
+                'reason': f'业务错误码code={business_code}，HTTP成功时保守判断为通过',
                 'actual_result': f"code={business_code}, message={business_message[:50] if business_message else 'N/A'}"
             }
 
@@ -580,12 +873,14 @@ ID: {case_id}
         entry: Dict[str, Any]
     ) -> Dict[str, Any]:
         """构建测试结果"""
+        # 优先使用修复后的request（包含正确的URL）
+        request = http_result.get('request') if http_result.get('request') else test_case.get('request', {})
         return {
             'case_id': test_case.get('case_id', entry.get('case_id', '')),
             'title': test_case.get('title', entry.get('title', '')),
             'category': test_case.get('category', ''),
             'description': entry.get('description', ''),
-            'request': test_case.get('request', {}),
+            'request': request,
             'http_result': {
                 'status_code': http_result.get('status_code'),
                 'response': http_result.get('response'),

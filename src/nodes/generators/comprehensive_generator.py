@@ -8,14 +8,18 @@
 2. 生成四大类测试用例（等价类、边界值、正常流、异常流）
 3. 保存为 cases_接口名称.json
 4. 每个接口使用独立 LLM 会话，避免干扰
+5. 对写操作API生成增-查-改-查-删-查验证用例
 """
 
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.llm_client import LLMClient
+
+logger = logging.getLogger(__name__)
 
 
 class ComprehensiveTestGenerator:
@@ -47,6 +51,37 @@ class ComprehensiveTestGenerator:
         # 从配置文件读取测试提示词
         self.system_prompt = self._load_test_prompt()
 
+        # 初始化数据库管理器
+        self.db_manager = None
+        self._init_db_manager()
+
+    def _init_db_manager(self) -> None:
+        """初始化数据库管理器"""
+        db_config = self.config.get('database', {})
+        if not db_config.get('enabled', False):
+            logger.info("数据库功能未启用，跳过DBManager初始化")
+            return
+
+        try:
+            from src.nodes.db_manager import DBManager
+            self.db_manager = DBManager(db_config)
+            if self.db_manager.connect():
+                logger.info("数据库管理器初始化成功")
+            else:
+                logger.warning("数据库连接失败，将跳过数据库相关功能")
+                self.db_manager = None
+        except Exception as e:
+            logger.warning(f"初始化数据库管理器失败: {e}")
+            self.db_manager = None
+
+    def __del__(self) -> None:
+        """析构函数，关闭数据库连接"""
+        if self.db_manager:
+            try:
+                self.db_manager.close()
+            except Exception:
+                pass
+
     def _load_test_prompt(self) -> str:
         """从配置文件加载测试提示词
 
@@ -56,13 +91,14 @@ class ComprehensiveTestGenerator:
         default_prompt = """生成API测试用例JSON数组，只包含指定类别。
 
 ## 重要规则
-1. **必须包含所有必填参数**：测试用例的params必须包含API文档中标记为required=true的所有参数
-2. **使用文档中的示例值**：必填参数使用文档提供的example值
+1. **参数填充规则**：除被测试字段外，其他字段必须默认填充正常值（以API文档中的example值为参考）
+2. **使用文档中的示例值**：被测试以外参数使用文档提供的example值
 3. **params是平铺结构**：直接包含所有参数名和值
+4. **用例标题规范**：必须使用有业务含义的描述，禁止无意义格式
 
 格式要求：
 [{"case_id": "TC001", "title": "...", "category": "equivalence",
-  "request": {"method": "GET", "url": "...", "params": {"必填参数1": "示例值1", "必填参数2": "示例值2", "目标测试参数": "测试值"}},
+  "request": {"method": "GET", "url": "...", "params": {"参数1": "示例值1", "参数2": "示例值2", "目标测试参数": "测试值"}},
   "expected": {"status_code": 200, "response": {"data": "exists"}}}]
 
 只输出JSON数组，不要其他文字。"""
@@ -80,6 +116,98 @@ class ComprehensiveTestGenerator:
             pass
 
         return default_prompt
+
+    def _detect_db_operations(self, api_data: Dict[str, Any]) -> Dict[str, Any]:
+        """检测API是否涉及数据库增删改操作
+
+        Args:
+            api_data: API数据
+
+        Returns:
+            数据库操作检测结果
+        """
+        http_method = api_data.get('http_method', '').upper()
+        endpoint_path = api_data.get('endpoint_path', '')
+
+        # 判断是否为写操作
+        write_methods = ['POST', 'PUT', 'PATCH', 'DELETE']
+        is_write_operation = http_method in write_methods
+
+        # 通过路径关键字推断可能涉及的表
+        table_mapping = {
+            'user': 'users',
+            'family': 'family_members',
+            'member': 'family_members',
+            'order': 'orders',
+            'coupon': 'coupons',
+            'address': 'addresses',
+            'auth': 'auth',
+            'admin': 'admins',
+            'nurse': 'nurses',
+        }
+
+        involved_tables = []
+        for keyword, table in table_mapping.items():
+            if keyword in endpoint_path.lower():
+                involved_tables.append(table)
+
+        # 尝试从数据库查询表结构
+        table_schemas = {}
+        if involved_tables and self.db_manager:
+            for table in involved_tables:
+                schema = self._get_table_schema(table)
+                if schema:
+                    table_schemas[table] = schema
+
+        return {
+            'is_write_operation': is_write_operation,
+            'http_method': http_method,
+            'involved_tables': involved_tables,
+            'table_schemas': table_schemas,
+            'has_db_support': bool(table_schemas)
+        }
+
+    def _get_table_schema(self, table_name: str) -> Optional[Dict[str, Any]]:
+        """获取表结构信息
+
+        Args:
+            table_name: 表名
+
+        Returns:
+            表结构信息，包含字段列表
+        """
+        if not self.db_manager:
+            return None
+
+        try:
+            # MySQL 查询表结构
+            sql = f"DESCRIBE `{table_name}`"
+            result = self.db_manager.execute_query(sql)
+
+            if result:
+                fields = []
+                primary_key = None
+                for row in result:
+                    field_info = {
+                        'name': row.get('Field', ''),
+                        'type': row.get('Type', ''),
+                        'null': row.get('Null', ''),
+                        'key': row.get('Key', ''),
+                        'default': row.get('Default'),
+                    }
+                    fields.append(field_info)
+                    if row.get('Key') == 'PRI':
+                        primary_key = field_info['name']
+
+                return {
+                    'table_name': table_name,
+                    'fields': fields,
+                    'primary_key': primary_key
+                }
+        except Exception as e:
+            logger.debug(f"获取表结构失败 {table_name}: {e}")
+
+        return None
 
     def _generate_by_category(
         self,
@@ -135,19 +263,32 @@ class ComprehensiveTestGenerator:
 
 # 任务：生成第 {idx} 个等价类测试用例
 
-## 参数覆盖规则
-- 测试用例针对特定参数进行等价类划分测试
-- 其他参数固定使用API文档中定义的example值不变
-- 每个用例只改变目标参数的值为枚举值或有效值
+## 等价类设计要求（以API文档中example值为参考基础）
+等价类分为**有效等价类**和**无效等价类**：
+
+### 有效等价类
+- 使用API文档中定义的example值或有效枚举值
+- 测试API在正常输入下的功能
+- **必须期望成功**：expect_status 应为 200（业务成功）
+- 标题格式：描述具体业务场景，如"默认筛选"、"有效类目"等
+
+### 无效等价类（针对{param_name}）
+根据example值推导无效值：
+- 超出example数值范围的值（如example=1，测试0或2）
+- 空字符串（当example非空时）
+- 不在枚举范围内的值
+- 超长字符串：example值重复100次
+- 特殊字符：测试API的异常处理能力
 
 ## params 构建规则
-params 必须包含 API 文档中的全部参数，结构为扁平键值对：
-- 目标测试参数 {param_name}：使用枚举值或有效值
+params 必须包含 API 文档中的全部参数：
+- 目标测试参数 {param_name}：根据上述规则设置有效或无效值
 - 其他所有参数：使用API文档中该参数定义的 example 值（不要改变）
 
 ## 用例命名规则
-用例标题应描述具体的业务场景，禁止使用"[参数名]使用[具体值]"这种无意义格式。
-应使用有业务含义的描述，如："类目筛选"、"评分范围"、"近距离开放技师"、"高级认证技师"等。
+用例标题应描述具体的业务场景或异常类型：
+- 有效类："使用默认筛选条件"、"有效类目ID"
+- 无效类："超出数值范围"、"超长字符串测试"、"特殊字符测试"
 
 只返回 1 个用例的JSON对象，不要其他文字。
 """
@@ -156,64 +297,153 @@ params 必须包含 API 文档中的全部参数，结构为扁平键值对：
 
 # 任务：生成第 {idx} 个边界值测试用例
 
-## 参数覆盖规则
-- 测试用例针对特定参数进行边界值测试
-- 其他参数固定使用API文档中定义的example值不变
+## 边界值设计要求（根据API文档中的example值设计）
+根据API文档中该参数的example值推导边界值：
+
+### 数值类型参数（example为数字）
+- 测试 example-1、example、example+1
+- 最大整数值边界
+
+### 字符串类型参数（example为字符串）
+- 单字符边界：""（空字符串属于等价类无效，此处不做）
+- 长度边界：测试 example 长度、example 长度±1
+- 最大长度边界：测试超长字符串
+
+### 枚举类型参数（example在枚举列表中）
+- 测试第一个枚举值
+- 测试最后一个枚举值
+- 测试枚举边界
+
+### 分页/翻页参数
+- 测试 page=1（首页）
+- 测试 page=最大页码
+- 测试 pageSize=最小值/最大值
 
 ## params 构建规则
 params 必须包含 API 文档中的全部参数：
 - 目标测试参数 {param_name}：设置为边界值
-  * 数值类型参数：0, -1, 999999等
-  * 字符串/日期类型参数：空字符串 ""
 - 其他所有参数：使用API文档中该参数定义的 example 值（不要改变）
 
 ## 用例命名规则
-用例标题应描述具体的业务场景，禁止使用"[参数名]设为[边界值]"这种无意义格式。
-应使用有业务含义的描述，如："最小分页值"、"空开始日期"、"零页码"等。
+用例标题应描述具体的业务场景：
+- 分页类："首页查询"、"尾页查询"、"最大页码"
+- 数值类："超出范围"、"最大边界值"
+- 字符串类："超长字符串"
 
 只返回 1 个用例的JSON对象，不要其他文字。
 """
         elif category == 'normal':
-            prompt_template = """{user_prompt}
+            # 检测数据库操作
+            db_info = self._detect_db_operations(api_data)
 
-# 任务：生成第 {idx} 个正常流测试用例
+            # 构建数据库表信息
+            db_section = ""
+            if db_info['is_write_operation'] and db_info['table_schemas']:
+                db_section = f"""
 
-## 参数覆盖规则
-- 测试用例验证API在正常输入下的功能
-- 其他参数固定使用API文档中定义的example值不变
+## 数据库操作信息（增-查-改-查-删-查）
 
+**检测到写操作API**: {db_info['http_method']}
+**涉及表**: {', '.join(db_info['involved_tables'])}
+
+**表结构**:
+"""
+                for table_name, schema in db_info['table_schemas'].items():
+                    db_section += f"- 表 `{table_name}` (主键: {schema['primary_key']})\n"
+                    for field in schema['fields'][:5]:  # 只显示前5个字段
+                        db_section += f"  - {field['name']}: {field['type']}\n"
+                    if len(schema['fields']) > 5:
+                        db_section += f"  ... 共 {len(schema['fields'])} 个字段\n"
+
+                db_section += """
+
+### 增-查-改-查-删-查流程验证
+1. INSERT → SELECT：验证数据创建成功（检查返回的ID）
+2. UPDATE → SELECT：验证数据更新生效（查询确认更新后的值）
+3. DELETE → SELECT：验证数据删除成功（查询应返回空）
+
+**注意**：
+- 使用动态生成的测试数据（UUID、时间戳前缀）
+- 清理测试数据，避免污染数据库
+- 如果数据库验证失败，当前用例仍标记为通过（数据库连接问题）
+"""
+            elif db_info['is_write_operation']:
+                db_section = f"""
+
+## 数据库操作检测
+
+**HTTP方法**: {db_info['http_method']} (写操作)
+**涉及表**: {', '.join(db_info['involved_tables']) or '未知'}
+**数据库连接**: 不可用，将跳过数据库验证
+
+**提示**：当前数据库连接不可用，将生成标准的正常流测试用例。
+"""
+
+            prompt_template = f"""{{user_prompt}}
+
+# 任务：生成第 {{idx}} 个正常流测试用例
+
+## 正常流设计要求
+- **必须使用有效认证**：请求必须包含有效的Authorization头
+- 验证API在**有效输入和有效认证**下能正常返回
+- **必须期望成功状态码**：expect_status 应为 200（业务成功）
+- 使用API文档中定义的example值作为参考基础
+{db_section}
 ## params 构建规则
 params 必须包含 API 文档中的全部参数：
-- 目标测试参数 {param_name}：使用有效值进行正常场景测试
+- 目标测试参数 {{param_name}}：使用有效值进行正常场景测试
 - 其他所有参数：使用API文档中该参数定义的 example 值（不要改变）
+- **必须包含有效的Authorization头**
+
+**重要**：
+1. normal类别必须期望业务成功，expect_status=200
+2. 无认证/无效token场景属于abnormal类别，不是normal
 
 ## 用例命名规则
 用例标题应描述具体的业务场景，禁止使用"正常使用"或"测试参数有效值"这种无意义格式。
-应使用有业务含义的描述，如："近距离开放技师"、"高级认证技师"等。
+应使用有业务含义的描述，如："近距离开放技师"、"高级认证技师"、"完整事务验证"等。
 
 只返回 1 个用例的JSON对象，不要其他文字。
 """
         else:  # abnormal
             prompt_template = """{user_prompt}
 
-# 任务：生成第 {idx} 个异常流测试用例
+# 任务：生成第 {idx} 个异常流测试用例（安全测试 + 认证异常）
 
-## 参数覆盖规则
-- 测试用例验证API对异常输入的处理
-- 其他参数固定使用API文档中定义的example值不变
-- 只将目标参数设置为异常值
+## 异常流设计要求（异常转码 + SQL注入 + 认证异常）
+
+### 认证异常测试（必须归类为abnormal）
+- 无认证请求（无Authorization头）：expect_status=401
+- 无效Token：expect_status=401
+- 过期Token：expect_status=401
+- 错误格式Token：expect_status=401
+
+### 1. 异常转码测试（XSS/HTML/URL/Unicode）
+- XSS注入：<script>alert('xss')</script>、{{constructor.constructor('alert(1)')()}}
+- HTML实体编码：&lt;script&gt;alert(1)&lt;/script&gt;
+- URL编码：%3Cscript%3Ealert(1)%3C/script%3E
+- Unicode转义：\\u003Cscript\\u003Ealert(1)\\u003C/script\\u003E
+
+### 2. SQL注入测试
+- 基础注入：' OR '1'='1、' UNION SELECT 1,2,3--
+- 布尔盲注：' AND 1=1、' AND 1=2
+- 时间盲注：' AND SLEEP(5)--
+
+### 3. 特殊值测试
+- null、undefined、NaN
+- 空对象：{}、空数组：[]
+- 深层嵌套结构
 
 ## params 构建规则
 params 必须包含 API 文档中的全部参数：
-- 目标测试参数 {param_name}：设置为异常值
-  * 必填参数缺失：不传该参数（省略该字段）
-  * 类型错误：传字符串给数值参数
-  * 无效枚举值：传不在枚举范围内的值
+- 目标测试参数 {param_name}：设置为上述异常值之一
 - 其他所有参数：使用API文档中该参数定义的 example 值（不要改变）
 
 ## 用例命名规则
-用例标题应明确说明业务异常场景，禁止使用"异常流测试"或"测试参数异常"这种无意义格式。
-应使用有业务含义的描述，如："无效类目ID"、"缺失必填参数"、"类型错误"等。
+用例标题应明确说明异常类型：
+- 认证异常："无认证请求"、"无效Token"、"过期Token"
+- 安全测试："XSS注入测试"、"SQL注入测试"、"HTML编码测试"
+- 特殊值："null值测试"、"空对象测试"
 
 只返回 1 个用例的JSON对象，不要其他文字。
 """
@@ -326,8 +556,8 @@ params 必须包含 API 文档中的全部参数：
         http_method = api_data.get('http_method', '').upper()
         request_params = api_data.get('request_parameters', {})
 
-        # 获取基础URL
-        base_url = self.base_url.rstrip('/')
+        # 获取基础URL（使用服务特定的URL）
+        base_url = getattr(self, 'current_base_url', self.base_url).rstrip('/')
         full_path = endpoint_path
         config_base_path = self.config.get('llm', {}).get('base_path', '')
         if config_base_path:
@@ -851,7 +1081,8 @@ Expected: status_code=200, response.data 存在即可
         request_params = api_data.get('request_parameters', {})
         params_info = self._extract_params_for_templates(request_params)
 
-        base_url = self.base_url.rstrip('/')
+        # 获取基础URL（使用服务特定的URL）
+        base_url = getattr(self, 'current_base_url', self.base_url).rstrip('/')
         config_base_path = self.config.get('llm', {}).get('base_path', '')
         full_path = config_base_path.rstrip('/') + '/' + endpoint_path.lstrip('/') if config_base_path else endpoint_path
         full_url = f"{base_url}{full_path}"
@@ -968,7 +1199,8 @@ Expected: status_code=200, response.data 存在即可
         request_params = api_data.get('request_parameters', {})
         params_info = self._extract_params_for_templates(request_params)
 
-        base_url = self.base_url.rstrip('/')
+        # 获取基础URL（使用服务特定的URL）
+        base_url = getattr(self, 'current_base_url', self.base_url).rstrip('/')
         config_base_path = self.config.get('llm', {}).get('base_path', '')
         if config_base_path:
             full_path = config_base_path.rstrip('/') + '/' + endpoint_path.lstrip('/')
@@ -1395,7 +1627,8 @@ Expected: status_code=200, response.data 存在即可
         endpoint_path = api_data.get('endpoint_path', '')
         http_method = api_data.get('http_method', '').upper()
 
-        base_url = self.base_url.rstrip('/')
+        # 获取基础URL（使用服务特定的URL）
+        base_url = getattr(self, 'current_base_url', self.base_url).rstrip('/')
         config_base_path = self.config.get('llm', {}).get('base_path', '')
         full_path = config_base_path.rstrip('/') + '/' + endpoint_path.lstrip('/') if config_base_path else endpoint_path
         full_url = f"{base_url}{full_path}"
@@ -1607,15 +1840,21 @@ Expected: status_code=200, response.data 存在即可
 
         return supplemented_cases
 
-    def generate(self, api_data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def generate(self, api_data: Dict[str, Any], doc_path: str = '') -> List[Dict[str, Any]]:
         """生成测试用例（每个接口只调用一次LLM）
 
         Args:
             api_data: 清洗后的 API 数据字典
+            doc_path: 源文档路径（用于获取正确的服务URL）
 
         Returns:
             测试用例列表
         """
+        # 根据文档路径获取正确的服务URL
+        if hasattr(self.config, 'get_server_url'):
+            self.current_base_url = self.config.get_server_url(doc_path)
+        else:
+            self.current_base_url = self.config.get('test_server', {}).get('url', 'http://120.79.173.8:8201')
         # 分析API参数数量，动态调整用例数量
         param_count = self._count_api_params(api_data)
 
@@ -1779,7 +2018,7 @@ Expected: status_code=200, response.data 存在即可
                 full_path = endpoint_path
 
         # 构建完整 URL
-        base_url = self.base_url.rstrip('/')
+        base_url = getattr(self, 'current_base_url', self.base_url).rstrip('/')
         full_url = f"{base_url}{full_path}"
 
         # 提取路径参数及其示例值

@@ -12,21 +12,21 @@ auth:
   token_header: Authorization
   token_prefix: 'Bearer '
 test_server:
-  url: http://120.79.173.8:8201/maiban-user
+  url: http://120.79.173.8:8201
   # 多服务配置
   services:
     maiban-user:
       url: http://120.79.173.8:8201/maiban-user
-      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiZXNUZW9KVFEyZHE5cjNFdU54UUlZNGlKTUgxejdhOVAifQ.VnMOSiGBYC_d1rK8tD82Ls8sQefFjwih9L2hT-4hpYQ
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiR3Fta2dBZkZxQ0xkaXpGR2RoODA5cnhrUVd4QU5FS1kifQ._QjoN-PZbr02HT13WyWh2QxilfwIhKK8E1lOGk5GExI
     maiban-nurse:
       url: http://120.79.173.8:8201/maiban-nurse
-      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoibGhDcGt0RjZtalZoaU5Fc2F4RkIzQXBKZ01nTEp1ZDMifQ.hNmeXQ16Zk-gxv5amu9f1YmwE7b_xu-k25u8hXLx75A
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiZUs1T0luZ0lTNDhBYjdKbWZZSmhsTmVZcXphZGNwSzUifQ.dTxwL2l4RxgocD-7L2DZoGJqYxQe7WIqjfQkqb7yJ0g
     maiban-auth:
       url: http://120.79.173.8:8201/maiban-auth
       token: ${MAIBAN_AUTH_TOKEN}
     maiban-admin:
       url: http://120.79.173.8:8201/maiban-admin
-      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjMsInJuU3RyIjoialg3MDZMYnhRQkFYbUx0dXJGdWFtbU9yR1dvT25ESXYifQ.ObGnuLuFxNMyEGngDkrpfRMRn8sRVD9GktPVQ9NNvDg
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjMsInJuU3RyIjoiSFR3UXlhME5BRlNXWUc3cjRjbHh5aE12TjV3ZnhGbnUifQ.wfuAnF52BWo30wXrQ0aQxovKXJLYeZfbwA4pNKbIPHk
   # 目录到服务映射
   directory_mapping:
     user: maiban-user

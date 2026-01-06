@@ -9,6 +9,7 @@
 import hashlib
 import json
 import re
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -1017,6 +1018,93 @@ class DataCleaner:
                                 'summary': summary,
                                 'description': description,
                                 'response_fields': self._get_response_fields(response_schema)
+                            }
+                        })
+
+                # 6.5 异常场景测试 - SQL注入/XSS/超长字符串/特殊字符（仅String类型参数）
+                if param_type == 'string':
+                    exception_cases = [
+                        {
+                            'type': 'SQL注入',
+                            'value': "'; DROP TABLE users; --",
+                            'case_id_suffix': 'SQLINJ',
+                            'title': f'{param_name}SQL注入测试',
+                            'desc': '测试SQL注入攻击字符串'
+                        },
+                        {
+                            'type': 'XSS攻击',
+                            'value': '<script>alert("xss")</script>',
+                            'case_id_suffix': 'XSS',
+                            'title': f'{param_name}XSS攻击测试',
+                            'desc': '测试XSS攻击字符串'
+                        },
+                        {
+                            'type': '超长字符串',
+                            'value': 'a' * 5000,
+                            'case_id_suffix': 'LONGS',
+                            'title': f'{param_name}超长字符串测试',
+                            'desc': '测试5000字符超长字符串'
+                        },
+                        {
+                            'type': '特殊字符',
+                            'value': '!@#$%^&*()_+-=[]{}|;\':",./<>?`~',
+                            'case_id_suffix': 'SPECL',
+                            'title': f'{param_name}特殊字符测试',
+                            'desc': '测试特殊字符集'
+                        },
+                        {
+                            'type': 'JSON注入',
+                            'value': '{"admin": true}',
+                            'case_id_suffix': 'JSONINJ',
+                            'title': f'{param_name}JSON注入测试',
+                            'desc': '测试JSON注入攻击'
+                        },
+                        {
+                            'type': 'Unicode注入',
+                            'value': '\u0000\u0001\u0002',
+                            'case_id_suffix': 'UNIC',
+                            'title': f'{param_name}Unicode注入测试',
+                            'desc': '测试Unicode控制字符注入'
+                        }
+                    ]
+
+                    for exc in exception_cases:
+                        # 构建测试请求
+                        if is_body_param:
+                            test_body = body_example.copy()
+                            test_body[param_name] = exc['value']
+                            request_body_str = json_module.dumps(test_body, ensure_ascii=False)
+                            request_part = f'"body":{request_body_str}'
+                        else:
+                            # URL编码特殊字符
+                            encoded_value = urllib.parse.quote(exc['value'])
+                            request_part = f'"params":{{"{param_name}":"{encoded_value}"}}'
+
+                        entries.append({
+                            'case_id': f'ABN_{param_name.upper()[:6]}_{exc["case_id_suffix"]}',
+                            'title': exc['title'],
+                            'description': f'{summary}接口，{param_name}异常场景测试 - {exc["desc"]}',
+                            'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试参数: {param_name} (string)
+- 异常类型: {exc['type']}
+- 测试值: {exc['value'][:100]}{'...(已截断)' if len(exc['value']) > 100 else ''}
+- 描述: {p['desc'] or "无"}
+
+请生成1个测试用例JSON：
+{{"case_id":"ABN_{param_name.upper()[:6]}_{exc["case_id_suffix"]}","title":"{exc['title']}","category":"abnormal","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":200,"expect_data_exists":true}}}}]''',
+                            'context': {
+                                'method': method,
+                                'path': path,
+                                'summary': summary,
+                                'description': description,
+                                'response_fields': self._get_response_fields(response_schema),
+                                'is_abnormal': True
                             }
                         })
 

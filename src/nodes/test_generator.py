@@ -66,7 +66,7 @@ class TestGenerator:
             print(f"  处理接口: {endpoint_path}")
 
             try:
-                cases = self.generator.generate(api_data)
+                cases = self.generator.generate(api_data, source_file)
                 if cases:
                     print(f"    -> 生成 {len(cases)} 个用例")
 

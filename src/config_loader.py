@@ -269,10 +269,18 @@ class ConfigLoader:
         else:
             service_name = mapping.get('default', '')
 
-        if service_name and service_name in services:
-            return services[service_name].get('url', '')
+        # 调试输出
+        print(f"      DEBUG: doc_path={doc_path}, parent_name={parent_name}, service_name={service_name}")
 
-        return ''
+        if service_name and service_name in services:
+            url = services[service_name].get('url', '')
+            print(f"      DEBUG: returning service URL: {url}")
+            return url
+
+        # 如果找不到映射，返回默认的test_server.url
+        default_url = self._config.get('test_server', {}).get('url', '')
+        print(f"      DEBUG: returning default URL: {default_url}")
+        return default_url
 
     def get_server_token(self, doc_path: str = '') -> str:
         """根据 API 文档路径获取对应的服务 Token

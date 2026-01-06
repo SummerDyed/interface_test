@@ -16,7 +16,11 @@
       "Bash(timeout:*)",
       "Bash(git cherry-pick:*)",
       "Bash(findstr:*)",
-      "Bash(git worktree:*)"
+      "Bash(git worktree:*)",
+      "Bash(cd:*)",
+      "Bash(find:*)",
+      "Bash(tee:*)",
+      "Bash(set:*)"
     ]
   }
 }

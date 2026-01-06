@@ -31,14 +31,46 @@ class HTTPExecutor:
         """初始化 HTTP 请求执行器
 
         Args:
-            config: 配置字典，包含 auth 和 test 配置
+            config: 配置字典或 ConfigLoader 对象
         """
-        self.config = config
-        self.auth_config = config.get('auth', {})
+        # 如果是 ConfigLoader 对象，获取内部字典
+        if hasattr(config, '_config'):
+            self._config_dict = config._config
+            self.config = config
+        else:
+            self._config_dict = config
+            self.config = config
+
+        self.auth_config = self._get_config('auth', {})
         self.default_token = self.auth_config.get('default_token', '')
         self.token_header = self.auth_config.get('token_header', 'Authorization')
         self.token_prefix = self.auth_config.get('token_prefix', 'Bearer ')
-        self.timeout = config.get('test', {}).get('http_timeout', 30)
+        self.timeout = self._get_config('test.http_timeout', 30)
+
+    def _get_config(self, key: str, default: Any = None) -> Any:
+        """获取配置值，支持 ConfigLoader 对象或字典
+
+        Args:
+            key: 配置键，支持点号分隔
+            default: 默认值
+
+        Returns:
+            配置值
+        """
+        if hasattr(self.config, 'get'):
+            # ConfigLoader 对象
+            return self.config.get(key, default)
+        elif isinstance(self._config_dict, dict):
+            # 字典
+            keys = key.split('.')
+            value = self._config_dict
+            for k in keys:
+                if isinstance(value, dict):
+                    value = value.get(k)
+                    if value is None:
+                        return default
+            return value if value is not None else default
+        return default
 
     def execute_request(
         self, test_step: Dict[str, Any], base_url: str = "", doc_path: str = ""
@@ -60,13 +92,15 @@ class HTTPExecutor:
             # 旧格式：action 为字符串
             action = test_step.get('action', '')
             method, url, headers, body = self._parse_action(action)
+            params = {}
         else:
             # 新格式：直接包含 method/url/params/headers
             request = test_step if 'method' in test_step else test_step.get('request', {})
             method = request.get('method', 'GET')
             url = request.get('url', '')
             headers = request.get('headers', {})
-            body = request.get('body') or request.get('params', {})
+            body = request.get('body', {})
+            params = request.get('params', {})  # 分离params和body
 
         # 构建完整 URL
         if base_url and url and not url.startswith('http'):
@@ -80,7 +114,7 @@ class HTTPExecutor:
 
         # 发送请求并记录时间
         start_time = time.time()
-        result = self._send_request(method, url, request_headers, body)
+        result = self._send_request(method, url, request_headers, body, params)
         duration_ms = int((time.time() - start_time) * 1000)
 
         result['duration_ms'] = duration_ms
@@ -102,8 +136,8 @@ class HTTPExecutor:
             return ''
 
         # 获取 services 和 mapping 配置
-        services = self.config.get('test_server.services', {})
-        mapping = self.config.get('test_server.directory_mapping', {})
+        services = self._get_config('test_server.services', {})
+        mapping = self._get_config('test_server.directory_mapping', {})
 
         if not services:
             return ''
@@ -199,7 +233,7 @@ class HTTPExecutor:
         return headers
 
     def _send_request(
-        self, method: str, url: str, headers: Dict[str, str], body: Optional[Any]
+        self, method: str, url: str, headers: Dict[str, str], body: Optional[Any], params: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """发送 HTTP 请求并返回结果
 
@@ -207,22 +241,23 @@ class HTTPExecutor:
             method: HTTP 方法
             url: 请求 URL
             headers: 请求头
-            body: 请求体
+            body: 请求体（用于POST/PUT/PATCH）
+            params: 查询参数（用于GET/DELETE）
 
         Returns:
             执行结果字典
         """
         try:
             if method == 'GET':
-                response = requests.get(url, headers=headers, timeout=self.timeout)
+                response = requests.get(url, headers=headers, params=params, timeout=self.timeout)
             elif method == 'POST':
-                response = requests.post(url, headers=headers, json=body, timeout=self.timeout)
+                response = requests.post(url, headers=headers, json=body, params=params, timeout=self.timeout)
             elif method == 'PUT':
-                response = requests.put(url, headers=headers, json=body, timeout=self.timeout)
+                response = requests.put(url, headers=headers, json=body, params=params, timeout=self.timeout)
             elif method == 'DELETE':
-                response = requests.delete(url, headers=headers, timeout=self.timeout)
+                response = requests.delete(url, headers=headers, params=params, timeout=self.timeout)
             elif method == 'PATCH':
-                response = requests.patch(url, headers=headers, json=body, timeout=self.timeout)
+                response = requests.patch(url, headers=headers, json=body, params=params, timeout=self.timeout)
             else:
                 return self._create_error_result(f"不支持的 HTTP 方法: {method}")
 
