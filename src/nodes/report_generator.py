@@ -47,6 +47,26 @@ class ReportGenerator:
         default_token: 默认认证 token
     """
 
+    def _calculate_summary(self, results: List[Dict]) -> Dict[str, Any]:
+        """计算测试结果摘要
+
+        Args:
+            results: 测试结果列表
+
+        Returns:
+            包含 total, passed, failed, pass_rate 的字典
+        """
+        total = len(results)
+        passed = sum(1 for r in results if r.get('assertion', {}).get('passed', False))
+        failed = total - passed
+        pass_rate = round(passed / total * 100, 2) if total > 0 else 0
+        return {
+            'total': total,
+            'passed': passed,
+            'failed': failed,
+            'pass_rate': pass_rate
+        }
+
     def __init__(
         self,
         results_dir: str = "test_results",
@@ -100,8 +120,13 @@ class ReportGenerator:
             for result_file in result_files:
                 with open(result_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
-                results = data.get('results', [])
-                summary = data.get('summary', {})
+                # 兼容两种格式：{'results': [...], 'summary': {...}} 或纯数组 [...]
+                if isinstance(data, list):
+                    results = data
+                    summary = self._calculate_summary(results)
+                else:
+                    results = data.get('results', [])
+                    summary = data.get('summary', {})
 
                 all_results.append({
                     'file_name': result_file.name.replace('results_', '').replace('.json', ''),

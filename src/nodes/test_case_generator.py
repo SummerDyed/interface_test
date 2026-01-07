@@ -30,6 +30,7 @@ def debug_log(message: str):
         log_dir = Path("logs")
         log_dir.mkdir(exist_ok=True)
         log_path = log_dir / "url_debug.log"
+        # 使用 UTF-8 编码，避免 Windows GBK 编码问题
         with open(log_path, 'a', encoding='utf-8') as f:
             f.write(f"[{datetime.now().isoformat()}] {message}\n")
     except Exception as e:
@@ -104,11 +105,10 @@ class TestCaseGenerator:
         print(f"    描述: {description}")
 
         # ===== 步骤1: LLM生成测试用例（开启会话）=====
-        # 构建system prompt并初始化messages
+        # 每个用例独立会话，生成和断言在同一会话中复用上下文
         system_prompt = "你是一个专业的API测试用例生成器。根据测试要求生成精确的测试用例JSON。只返回JSON数组，不要任何其他文字。JSON必须严格合法。必须包含所有必填字段，不要只包含被测试的单个字段。"
-        messages = [{"role": "system", "content": system_prompt}]
 
-        test_case, messages = self._generate_case(prompt, case_id, messages)
+        test_case = self._generate_case(prompt, case_id, system_prompt)
         if not test_case:
             print(f"    错误: 生成测试用例失败")
             return None
@@ -122,8 +122,9 @@ class TestCaseGenerator:
         http_result = self._execute_request(test_case, file_path)
         print(f"    执行完成: status={http_result.get('status_code')}, elapsed={http_result.get('elapsed_ms')}ms")
 
-        # ===== 步骤3: LLM断言（同一会话继续）=====
-        assertion = self._assert(test_case, http_result, context, case_id, messages)
+        # ===== 步骤3: LLM断言（同一会话继续，只传递用例+执行结果）=====
+        # 只传递测试用例摘要和HTTP响应，不传对话历史
+        assertion = self._assert(test_case, http_result, context, case_id, system_prompt)
         passed = assertion.get('passed', False)
         status = "PASS" if passed else "FAIL"
         print(f"    断言: {status} - {assertion.get('reason', '无')}")
@@ -214,23 +215,26 @@ class TestCaseGenerator:
         self,
         prompt: str,
         case_id: str,
-        messages: List[Dict[str, str]]
-    ) -> tuple[Optional[Dict[str, Any]], List[Dict[str, str]]]:
+        system_prompt: str
+    ) -> Optional[Dict[str, Any]]:
         """调用LLM生成测试用例
 
         Args:
             prompt: 用例要求提示词
             case_id: 用例ID
-            messages: 消息历史（包含system prompt）
+            system_prompt: 系统提示词
 
         Returns:
-            (测试用例字典, 更新后的messages)，失败返回(None, messages)
+            测试用例字典，失败返回None
         """
         try:
-            # 使用传入的messages，追加user消息
-            request_messages = messages + [{"role": "user", "content": prompt}]
+            # 构建生成消息
+            generate_messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt}
+            ]
             response = self.llm_client.chat(
-                messages=request_messages,
+                messages=generate_messages,
                 temperature=0.1,
                 max_tokens=2048,
                 phase=f"生成测试用例-{case_id}"
@@ -246,27 +250,25 @@ class TestCaseGenerator:
                 test_case = cases[0]
                 # 补全缺失的必填字段
                 test_case = self._complete_required_fields(test_case, prompt)
-                # 返回测试用例和更新后的messages
-                return test_case, request_messages
+                return test_case
 
-            return None, messages
+            return None
 
         except json.JSONDecodeError as e:
             print(f"    JSON解析错误: {e}")
-            # 尝试修复未加引号的键
             try:
                 fixed_content = self._fix_unquoted_keys(json_content)
                 cases = json.loads(fixed_content)
                 if isinstance(cases, list) and cases:
                     test_case = cases[0]
                     test_case = self._complete_required_fields(test_case, prompt)
-                    return test_case, request_messages
+                    return test_case
             except:
                 pass
-            return None, messages
+            return None
         except Exception as e:
             print(f"    生成测试用例异常: {e}")
-            return None, messages
+            return None
 
     def _complete_required_fields(self, test_case: Dict, prompt: str) -> Dict[str, Any]:
         """补全测试用例中缺失的必填字段
@@ -472,7 +474,7 @@ class TestCaseGenerator:
         http_result: Dict[str, Any],
         context: Dict[str, Any],
         case_id: str,
-        messages: List[Dict[str, str]]
+        system_prompt: str
     ) -> Dict[str, Any]:
         """调用LLM进行断言判断
 
@@ -481,7 +483,7 @@ class TestCaseGenerator:
             http_result: HTTP执行结果
             context: 接口上下文
             case_id: 用例ID
-            messages: 消息历史（包含之前的对话）
+            system_prompt: 系统提示词（用于生成阶段的）
 
         Returns:
             断言结果
@@ -518,48 +520,95 @@ class TestCaseGenerator:
         category = test_case.get('category', '')
         is_boundary = context.get('is_boundary', False)
         is_abnormal = context.get('is_abnormal', False)
+        is_required = context.get('is_required', None)  # 必填参数标记
+        param_name = context.get('param_name', '')  # 被测试的参数名
+        attack_type = context.get('attack_type', '')  # 攻击类型（用于异常测试）
 
-        # 构建断言提示词（包含判断规则和返回结果）
-        assertion_prompt = self._build_assertion_prompt(test_case, http_result, context, method)
+        # 构建断言提示词
+        assertion_prompt = self._build_assertion_prompt(test_case, http_result, context, is_required, param_name, attack_type)
+        # 打印时忽略编码错误（Windows GBK 控制台可能无法显示某些 Unicode 字符）
+        try:
+            print(f"    断言提示词:\n{assertion_prompt}")
+        except UnicodeEncodeError:
+            print(f"    断言提示词: [包含Unicode字符，详见日志文件]")
 
         try:
             # 根据HTTP方法判断接口类型
             is_query = method.upper() == 'GET'
             is_write = method.upper() in ['POST', 'PUT', 'PATCH', 'DELETE']
 
-            # 构建不同类型接口的判断规则（简洁版，只发一次）
+            # 构建判断规则 - 智能化的参数容忍度判断
             if is_query:
-                rules_hint = "查询接口：非必填参数可被容忍返回成功，必填参数缺失返回业务错误"
+                if is_required is True:
+                    # 必填参数测试：错误容忍度低
+                    rules_hint = "查询接口-必填参数：必填参数缺失时，服务器应返回业务错误(code≠0/200)"
+                elif is_required is False:
+                    # 可选参数测试：错误容忍度高
+                    rules_hint = "查询接口-可选参数：可选参数缺失时，服务器可容忍返回成功(code=0/200)"
+                else:
+                    rules_hint = "查询接口：非必填参数可被容忍返回成功，必填参数缺失返回业务错误"
             elif is_write:
                 rules_hint = "增删改接口：所有参数都严格校验，期望code=0或200表示成功"
             else:
                 rules_hint = "根据业务码和消息判断结果"
 
-            # 边界值测试特殊规则：服务器正确拒绝无效值=测试通过
+            # 边界值测试特殊规则
             if is_boundary:
-                rules_hint += "\n边界值测试：服务器返回400/HTTP错误或业务错误码(code≠0且≠200)表示正确拒绝无效输入，应判断为PASS"
+                rules_hint += "；边界值测试：服务器拒绝无效值=通过，接受则需根据业务逻辑判断是否合理"
 
-            # 异常场景测试特殊规则：服务器正确拒绝恶意输入=测试通过
+            # 异常测试特殊规则 - 智能判断
             if is_abnormal:
-                rules_hint += "\n异常场景测试：服务器返回400/HTTP错误或业务错误码(code≠0且≠200)表示正确拒绝恶意输入，应判断为PASS；如果返回code=0/200且业务正常处理，可能存在安全漏洞"
+                if attack_type in ['SQL注入', 'XSS攻击', 'JSON注入', 'Unicode注入']:
+                    rules_hint += f"；安全测试({attack_type})：服务器应拒绝恶意输入=通过，接受则存在安全漏洞"
+                elif attack_type in ['超长字符串', '特殊字符']:
+                    rules_hint += f"；输入校验测试({attack_type})：服务器可拒绝或接受，需结合message语义判断"
+                else:
+                    rules_hint += "；异常测试：服务器拒绝恶意输入=通过；接受则可能存在安全漏洞"
 
-            # 继续同一会话进行断言（规则内嵌在用户消息中，避免重复system）
+            # 构建断言消息：system + 测试用例摘要 + HTTP响应结果
+            # 只传递断言需要的核心信息，不包含之前用例生成的对话历史
+            # 专门的断言 system prompt
+            assertion_system_prompt = """你是一个专业的API测试断言器。
+根据测试用例信息和服务器响应结果，判断测试是否通过。
+
+判断规则：
+1. 业务成功 = code(0或200)
+2. 业务错误 = code不是0或200
+3. 安全/边界测试时：
+   - 服务器拒绝恶意输入(code≠0/200) → PASS
+   - 服务器识别攻击后使用默认参数处理并返回(code=0/200) → PASS（防御策略：攻击转为默认值）
+   - 服务器直接接受恶意输入且使用原参数 → FAIL（安全漏洞）
+4. 根据测试类型(有效值/异常/边界/安全)综合判断
+
+请返回JSON格式：
+{
+    "passed": true/false,  // 测试是否通过
+    "reason": "判断理由说明",
+    "actual_result": "实际结果描述"
+}
+
+只返回JSON，不要任何其他文字。"""
+            assertion_messages = [
+                {"role": "system", "content": assertion_system_prompt},
+                {"role": "user", "content": assertion_prompt}
+            ]
+
+            # 同一会话继续断言
             response = self.llm_client.chat(
-                messages=messages + [
-                    {"role": "user", "content": f"""【测试断言规则】
-你是API测试断言器。核心规则：业务成功=code(0或200)，业务错误=其他code。判断依据：业务码、消息、数据。HTTP状态码仅参考。
-
-{rules_hint}
-
-当前测试信息：
-{assertion_prompt}"""}
-                ],
+                messages=assertion_messages,
                 temperature=0.1,
                 max_tokens=512,
                 phase=f"断言-{case_id}"
             )
             json_content = self.llm_client._extract_json(response)
+
+            # 调试日志：记录提取的JSON内容
+            debug_log(f"[{case_id}] 提取的JSON内容: {json_content[:500] if len(json_content) > 500 else json_content}")
+
             result = json.loads(json_content)
+
+            # 调试日志：记录解析结果
+            debug_log(f"[{case_id}] 解析结果: {str(result)[:500]}")
 
             # 确保字段完整
             if 'passed' not in result:
@@ -572,10 +621,33 @@ class TestCaseGenerator:
             # 缓存结果
             self._assertion_cache[cache_key] = result.copy()
             result['cached'] = False
+
+            # 后处理：对于 ABN 测试，根据用户需求调整判断结果
+            # 规则：如果返回 code=200 + 空列表，视为服务器正确处理了攻击，应判 PASS
+            if is_abnormal and not result.get('passed', True):
+                response = http_result.get('response', {})
+                if isinstance(response, dict):
+                    business_code = response.get('code')
+                    business_data = response.get('data')
+                    if business_code in [0, 200] and isinstance(business_data, dict):
+                        data_list = business_data.get('list', [])
+                        data_total = business_data.get('total', 0)
+                        if (isinstance(data_list, list) and len(data_list) == 0) or data_total == 0:
+                            result['passed'] = True
+                            result['reason'] = f'安全测试通过：服务器返回默认结果(空列表)，攻击输入被安全处理(后处理修正)'
+
             return result
 
         except Exception as e:
-            return self._simple_assertion(http_result, is_boundary=is_boundary, is_abnormal=is_abnormal)
+            # 从请求中提取params作为request_params
+            request_params = test_case.get('request', {}).get('params', {})
+            return self._simple_assertion(
+                http_result,
+                request_params=request_params,
+                is_boundary=is_boundary,
+                is_abnormal=is_abnormal,
+                is_required=is_required
+            )
 
     def _fix_url_service(self, url: str, doc_path: str) -> str:
         """修复URL中的服务名称
@@ -672,17 +744,22 @@ class TestCaseGenerator:
         test_case: Dict[str, Any],
         http_result: Dict[str, Any],
         context: Dict[str, Any],
-        method: str = ''
+        is_required: bool = None,
+        param_name: str = '',
+        attack_type: str = ''
     ) -> str:
-        """构建断言提示词 - 包含返回内容的语义理解"""
+        """构建断言提示词 - 包含返回内容的语义理解和业务场景分析"""
         case_id = test_case.get('case_id', '')
         title = test_case.get('title', '')
         category = test_case.get('category', '')
+        description = test_case.get('description', '')
         expected = test_case.get('assertion', {})
 
-        # 提取必填/非必填参数信息
-        required_params = self._extract_required_params(context)
-        optional_params = self._extract_optional_params(context)
+        # 从context获取业务上下文（兼容不同字段名）
+        interface_summary = context.get('interface_summary') or context.get('summary', '')
+        endpoint = context.get('endpoint') or context.get('path', '')
+        api_description = context.get('description', '')
+        method = context.get('method', '')  # 从context获取HTTP方法
 
         actual_status = http_result.get('status_code')
         actual_response = http_result.get('response')
@@ -694,10 +771,12 @@ class TestCaseGenerator:
         business_code = None
         business_message = None
         business_data = None
+        response_structure = None
         if isinstance(actual_response, dict):
             business_code = actual_response.get('code')
             business_message = actual_response.get('message', '')
             business_data = actual_response.get('data')
+            response_structure = list(actual_response.keys()) if actual_response else []
         elif isinstance(actual_response, str):
             try:
                 parsed = json.loads(actual_response)
@@ -705,6 +784,7 @@ class TestCaseGenerator:
                     business_code = parsed.get('code')
                     business_message = parsed.get('message', '')
                     business_data = parsed.get('data')
+                    response_structure = list(parsed.keys()) if parsed else []
             except:
                 pass
 
@@ -725,145 +805,314 @@ class TestCaseGenerator:
 
         # 分析测试意图
         test_intent = ""
+        test_scenario = ""
+        tolerance_level = ""  # 错误容忍度说明
+
         if category in ['valid_eq', 'normal']:
             test_intent = "验证有效输入能正确处理并返回成功响应"
-        elif category in ['invalid_eq', 'abnormal']:
+            test_scenario = "这是一个正常业务场景测试，期望服务器成功处理请求"
+        elif category in ['invalid_eq']:
             test_intent = f"验证无效输入能正确拒绝，错误信息应包含'{expect_error}'相关描述"
+            if is_required is True:
+                test_scenario = f"【必填参数严格校验】{param_name}是必填参数，传入无效值时服务器必须返回业务错误码(code≠0/200)"
+                tolerance_level = "【错误容忍度：低】必填参数测试，服务器必须拒绝无效值，返回错误码"
+            elif is_required is False:
+                test_scenario = f"【非必填参数宽容处理】{param_name}是非必填参数，传入无效值时服务器可使用默认值，返回成功码也是可接受的"
+                tolerance_level = "【错误容忍度：高】非必填参数测试，服务器可宽容处理（使用默认值），返回成功(code=0/200)也判PASS"
+            else:
+                test_scenario = "这是一个异常测试，期望服务器拒绝无效输入并返回业务错误码"
+                tolerance_level = "【错误容忍度：低】参数校验测试，期望返回业务错误码"
+        elif category == 'abnormal':
+            test_intent = f"验证恶意输入({attack_type})能被正确过滤和拒绝"
+            if attack_type in ['SQL注入', 'XSS攻击', 'JSON注入', 'Unicode注入']:
+                test_scenario = f"安全攻击测试({attack_type})：服务器应检测并拒绝恶意输入，保护系统安全"
+                tolerance_level = "【错误容忍度：极低】安全相关测试，恶意输入必须被拒绝，接受则存在安全漏洞"
+            else:
+                test_scenario = f"异常输入测试({attack_type})：服务器应正确处理异常情况"
+                tolerance_level = "【错误容忍度：中】异常输入测试，需结合message语义判断处理是否合理"
         elif category == 'boundary':
             test_intent = "验证边界值能被正确处理"
+            test_scenario = "边界值测试：输入在有效范围边缘，期望服务器正确处理"
+            tolerance_level = "【错误容忍度：中】边界值测试，拒绝或接受都可能合理，需结合业务逻辑判断"
         else:
             test_intent = "根据测试场景验证预期行为"
+            test_scenario = "根据测试类型判断预期行为"
 
-        return f"""用例ID: {case_id}
+        # 业务码语义分析
+        code_semantic = ""
+        if business_code in [0, 200]:
+            code_semantic = "✓ 业务成功：code=0或200表示请求被成功处理"
+        elif business_code == 40001:
+            code_semantic = "✗ 参数错误：请求参数不合法"
+        elif business_code == 40101:
+            code_semantic = "✗ 未授权：需要登录或Token无效"
+        elif business_code == 40301:
+            code_semantic = "✗ 权限不足：无权限执行此操作"
+        elif business_code == 40401:
+            code_semantic = "✗ 资源不存在：指定的数据不存在"
+        elif business_code == 50001:
+            code_semantic = "✗ 服务器错误：内部处理异常"
+        else:
+            code_semantic = f"? 未知业务码：code={business_code}，需要结合message判断"
+
+        # 检测是否使用了默认值处理（攻击防御策略）
+        default_check_info = ""
+        is_business_success = business_code in [0, 200]  # 在此作用域内定义
+        if category in ['abnormal', 'boundary'] and is_business_success:
+            # 从请求参数获取被测试的参数值
+            req_params = test_case.get('request', {}).get('params', {})
+            if isinstance(business_data, dict):
+                default_checks = []
+                # 检查 pageNum 是否被修正
+                req_page_num = req_params.get('pageNum')
+                resp_page_num = business_data.get('pageNum')
+                if req_page_num == 0 and resp_page_num == 1:
+                    default_checks.append("pageNum: 0→1(默认页码)")
+
+                # 检查 pageSize 是否被修正
+                req_page_size = req_params.get('pageSize')
+                resp_page_size = business_data.get('pageSize')
+                if req_page_size == 0 and resp_page_size and resp_page_size > 0:
+                    default_checks.append(f"pageSize: 0→{resp_page_size}(默认数量)")
+
+                if default_checks:
+                    default_check_info = f"\n【防御策略检测】服务器使用了默认参数处理：{'; '.join(default_checks)}"
+
+        return f"""【业务场景分析】
+接口名称: {interface_summary}
+接口路径: {method} {endpoint}
+接口描述: {api_description}
+测试场景: {test_scenario}
+{tolerance_level}
+
+【测试用例】
+ID: {case_id}
 标题: {title}
 类型: {category}
+用例描述: {description}
 测试意图: {test_intent}
+被测试参数: {param_name if param_name else 'N/A'}
+攻击类型: {attack_type if attack_type else 'N/A'}
 
-参数约束:
-- 方法: {method}
-- 必填: {required_params if required_params else '无'}
-- 非必填: {optional_params if optional_params else '无'}
+【实际返回内容 - 核心判断依据】
+业务码(code): {business_code}
+业务码语义: {code_semantic}
+业务消息(message): {business_message}
+响应结构字段: {response_structure if response_structure else 'N/A'}
 
-实际返回:
-- HTTP: {actual_status}
-- 业务码: {business_code}
-- 消息: {business_message}
-- 数据: {str(business_data)[:300] if business_data else '无'}
+【实际返回内容 - 数据详情】
+业务数据(data): {json.dumps(business_data, ensure_ascii=False)[:300] if business_data else 'N/A'}{default_check_info}
 
-根据测试意图和业务含义判断结果，只返回JSON：{{"passed":true/false,"reason":"说明","actual_result":"摘要"}}"""
+【完整响应】
+{response_str}
 
-    def _simple_assertion(self, http_result: Dict[str, Any], is_boundary: bool = False, is_abnormal: bool = False) -> Dict[str, Any]:
-        """简单断言（LLM失败时的回退）- 基于HTTP状态码和业务码判断
+【性能指标】
+响应时间: {elapsed}ms
+HTTP状态码: {actual_status}（该API通常返回200，关注业务码）
+
+【预期结果】
+期望业务码: {expect_status}
+期望数据存在: {expect_data}
+期望错误包含: {expect_error}
+
+【智能判断指南】
+1. 正常测试(code=0/200)：期望服务器成功处理请求
+2. 必填参数测试：期望服务器严格校验，必填参数缺失/无效时返回业务错误(code≠0/200)
+3. 可选参数测试：服务器可灵活处理，返回成功或错误都可接受
+4. 安全攻击测试(SQL注入/XSS等)：
+   - 拒绝恶意输入(code≠0/200) → PASS
+   - 使用默认参数处理返回(code=0/200) → PASS（防御策略：识别攻击后转为默认值）
+   - 直接接受恶意输入 → FAIL（安全漏洞）
+5. 边界值测试：拒绝、使用默认值、或接受都可能合理，需结合业务逻辑判断
+6. 最终判断：结合code语义、message含义、是否使用默认值、test_scenario和tolerance_level综合判断"""
+
+    def _is_using_default_value(self, request_params: Dict, http_result: Dict) -> tuple:
+        """检测服务器是否使用了默认参数值处理请求
+
+        Args:
+            request_params: 请求参数
+            http_result: HTTP响应结果
+
+        Returns:
+            (is_using_default, default_info) - 是否使用了默认值，默认值信息
+        """
+        response = http_result.get('response', {})
+        if isinstance(response, str):
+            try:
+                response = json.loads(response)
+            except:
+                return False, ""
+
+        data = response.get('data', {})
+        if not isinstance(data, dict):
+            return False, ""
+
+        # 常见默认值检测
+        defaults_info = []
+
+        # pageNum 检测
+        req_page_num = request_params.get('pageNum')
+        resp_page_num = data.get('pageNum')
+        if req_page_num == 0 and resp_page_num == 1:
+            defaults_info.append(f"pageNum: 输入0 → 返回1(默认页码)")
+
+        # pageSize 检测
+        req_page_size = request_params.get('pageSize')
+        resp_page_size = data.get('pageSize')
+        if req_page_size == 0 and resp_page_size and resp_page_size > 0:
+            defaults_info.append(f"pageSize: 输入0 → 返回{resp_page_size}(默认每页数量)")
+
+        return len(defaults_info) > 0, "; ".join(defaults_info)
+
+    def _simple_assertion(
+        self,
+        http_result: Dict[str, Any],
+        request_params: Dict = None,
+        is_boundary: bool = False,
+        is_abnormal: bool = False,
+        is_required: bool = None
+    ) -> Dict[str, Any]:
+        """简单断言（LLM失败时的回退）- 以业务码为准，HTTP码为辅
 
         判断规则：
-        - 边界值测试：HTTP 4xx/业务错误码 → PASS（服务器正确拒绝无效值）
-        - 异常场景测试：HTTP 4xx/业务错误码 → PASS（服务器正确拒绝恶意输入）
-        - 普通测试：HTTP 4xx/5xx → FAIL
-        - HTTP 2xx + code=0/200 → PASS
-        - HTTP 2xx + code!=0且!=200 → 保守判断为PASS（可能是预期的业务错误）
+        - 以业务响应码(code)为主要判断依据
+        - HTTP状态码仅作为辅助参考
+        - 边界值/异常测试：业务码≠0/200 → PASS（服务器正确拒绝）
+        - 边界值/异常测试：业务码=0/200但使用默认参数处理 → PASS（服务器正确使用默认值）
+        - 正常测试：业务码=0/200 → PASS
+        - 正常测试：业务码≠0/200 → FAIL（服务器拒绝有效输入）
         """
         success = http_result.get('success', False)
         error = http_result.get('error', '')
         response = http_result.get('response', {})
         status_code = http_result.get('status_code')
 
-        # 解析业务响应码
+        # 解析业务响应码和数据
         business_code = None
         business_message = None
+        business_data = None
         if isinstance(response, dict):
             business_code = response.get('code')
             business_message = response.get('message', '')
+            business_data = response.get('data')
         elif isinstance(response, str):
             try:
                 parsed = json.loads(response)
                 if isinstance(parsed, dict):
                     business_code = parsed.get('code')
                     business_message = parsed.get('message', '')
+                    business_data = parsed.get('data')
             except:
                 pass
+
+        # 构建实际结果描述
+        actual_result = f"业务码={business_code}, message={business_message[:50] if business_message else 'N/A'}"
+        if status_code:
+            actual_result += f", HTTP状态码={status_code}"
 
         # HTTP请求失败
         if not success:
             return {
                 'passed': False,
                 'reason': f"HTTP请求失败: {error or '未知错误'}",
-                'actual_result': f"success={success}"
+                'actual_result': actual_result
             }
 
-        # 边界值测试：HTTP 4xx/业务错误码 → PASS（服务器正确拒绝无效值）
+        # 业务成功判断
+        is_business_success = business_code in [0, 200]
+
+        # 边界值测试：期望服务器拒绝无效值或使用默认值处理
         if is_boundary:
-            if status_code and status_code >= 400:
+            if not is_business_success:
                 return {
                     'passed': True,
-                    'reason': f'边界值测试：服务器正确拒绝无效值(status={status_code})',
-                    'actual_result': f"status={status_code}, code={business_code}"
+                    'reason': f'边界值测试通过：服务器拒绝无效值(业务码={business_code})',
+                    'actual_result': actual_result
                 }
-            if business_code is not None and business_code not in [0, 200]:
-                return {
-                    'passed': True,
-                    'reason': f'边界值测试：服务器正确拒绝无效值(business_code={business_code})',
-                    'actual_result': f"code={business_code}, message={business_message[:50] if business_message else 'N/A'}"
-                }
-            # 边界值测试却返回成功，可能有问题
-            if business_code in [0, 200]:
+            else:
+                # 检查是否使用了默认值处理
+                if request_params:
+                    is_default, default_info = self._is_using_default_value(request_params, http_result)
+                    if is_default:
+                        return {
+                            'passed': True,
+                            'reason': f'边界值测试通过：服务器使用默认值处理({default_info})',
+                            'actual_result': actual_result
+                        }
                 return {
                     'passed': False,
-                    'reason': f'边界值测试：服务器错误地接受了无效输入',
-                    'actual_result': f"code={business_code}, message={business_message[:50] if business_message else 'N/A'}"
+                    'reason': f'边界值测试失败：服务器接受了无效输入(业务码={business_code})',
+                    'actual_result': actual_result
                 }
 
-        # 异常场景测试：HTTP 4xx/业务错误码 → PASS（服务器正确拒绝恶意输入）
+        # 异常测试：期望服务器拒绝恶意输入或使用默认值处理
+        # 用户需求：攻击测试处理策略是转为默认值，如果返回的是默认结果也判pass
+        # 默认结果定义：code=200 + 返回空列表（暗示攻击输入被忽略/使用默认值）
         if is_abnormal:
-            if status_code and status_code >= 400:
+            if not is_business_success:
                 return {
                     'passed': True,
-                    'reason': f'异常测试：服务器正确拒绝恶意输入(status={status_code})',
-                    'actual_result': f"status={status_code}, code={business_code}"
+                    'reason': f'安全测试通过：服务器拒绝恶意输入(业务码={business_code})',
+                    'actual_result': actual_result
                 }
-            if business_code is not None and business_code not in [0, 200]:
-                return {
-                    'passed': True,
-                    'reason': f'异常测试：服务器正确拒绝恶意输入(business_code={business_code})',
-                    'actual_result': f"code={business_code}, message={business_message[:50] if business_message else 'N/A'}"
-                }
-            # 异常测试却返回成功，可能存在安全漏洞
-            if business_code in [0, 200]:
+            else:
+                # 优先检查是否使用了默认值处理（pageSize/pageNum变化）
+                if request_params:
+                    is_default, default_info = self._is_using_default_value(request_params, http_result)
+                    if is_default:
+                        return {
+                            'passed': True,
+                            'reason': f'安全测试通过：服务器识别攻击并使用默认值处理({default_info})',
+                            'actual_result': actual_result
+                        }
+
+                # 检查是否返回默认结果（空列表，暗示攻击被忽略/使用默认值）
+                # 这种情况说明服务器虽然返回code=200，但攻击输入被安全处理（返回空数据）
+                if isinstance(business_data, dict):
+                    data_list = business_data.get('list', [])
+                    data_total = business_data.get('total', 0)
+                    # 如果返回空列表，视为攻击被正确处理（忽略恶意输入）
+                    if (isinstance(data_list, list) and len(data_list) == 0) or data_total == 0:
+                        return {
+                            'passed': True,
+                            'reason': f'安全测试通过：服务器返回默认结果(空列表)，攻击输入被安全处理',
+                            'actual_result': actual_result
+                        }
+
                 return {
                     'passed': False,
-                    'reason': f'异常测试：服务器可能存在安全漏洞，接受了恶意输入',
-                    'actual_result': f"code={business_code}, message={business_message[:50] if business_message else 'N/A'}"
+                    'reason': f'安全警告：服务器接受了恶意输入，可能存在安全漏洞(业务码={business_code})',
+                    'actual_result': actual_result
                 }
 
-        # 普通测试：HTTP 4xx/5xx 错误 → FAIL
-        if status_code and status_code >= 400:
+        # 必填参数测试：期望服务器严格校验
+        if is_required is True:
+            if not is_business_success:
+                return {
+                    'passed': True,
+                    'reason': f'必填参数校验通过：服务器拒绝无效值(业务码={business_code})',
+                    'actual_result': actual_result
+                }
+            else:
+                return {
+                    'passed': False,
+                    'reason': f'必填参数校验失败：服务器接受了无效的必填参数(业务码={business_code})',
+                    'actual_result': actual_result
+                }
+
+        # 普通测试：期望业务成功
+        if is_business_success:
+            return {
+                'passed': True,
+                'reason': f'业务成功(业务码={business_code})',
+                'actual_result': actual_result
+            }
+        else:
             return {
                 'passed': False,
-                'reason': f'HTTP错误(status={status_code})，测试用例不通过',
-                'actual_result': f"status={status_code}"
+                'reason': f'业务失败：期望成功但服务器返回业务码={business_code}',
+                'actual_result': actual_result
             }
-
-        # 业务码为0或200，表示成功
-        if business_code in [0, 200]:
-            return {
-                'passed': True,
-                'reason': f'业务成功(code={business_code})',
-                'actual_result': f"code={business_code}, message={business_message[:50] if business_message else 'N/A'}"
-            }
-
-        # 其他业务码（HTTP 2xx），保守判断为PASS
-        if business_code is not None:
-            return {
-                'passed': True,
-                'reason': f'业务错误码code={business_code}，HTTP成功时保守判断为通过',
-                'actual_result': f"code={business_code}, message={business_message[:50] if business_message else 'N/A'}"
-            }
-
-        # 没有业务码，HTTP成功，保守判断为成功
-        return {
-            'passed': True,
-            'reason': 'HTTP请求成功，无业务码时保守判断为通过',
-            'actual_result': f"HTTP成功，无业务码"
-        }
 
     def _build_result(
         self,

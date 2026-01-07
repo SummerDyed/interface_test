@@ -1,33 +1,32 @@
 llm:
   provider: minimax
   model: abab6.5-chat
-  api_key: sk-api-t6lQ-SFTmkc1T1dRJGGnGjiptqGq1jL0DsoQTC1ZuysfXPye7C2foRrlt1-ogy__lX82IHOgtZGqoLD9_ZE9R5ubh1IXBuBJL5MUoCrITtxngrsjFDra94c
+  api_key: sk-api-gn-oSccNbRLt2UmGsiNmDna2rjNnktIUBK6AnZFQZMqy-7FbTILZIxb2Oki_iwXEdLD_ajD7Im1pC1lR_1IK1HvGV2F-_9sXYrOkGCs7vczqxikysy0g3II
+  
   base_url: https://api.minimax.chat/v1/chat/completions
   limits:
     max_output_tokens: 8192
     soft_limit: true
     no_cache: true
 auth:
-  default_token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjksInJuU3RyIjoib1dESU1Wb2w5ell2NzZhQlI3aEZSTFBNaWlvcUU5RmwifQ.ucdtmflR4iDqfYlqywMXWrov-lP8lgU-Xv8ZPNKvTx0
+  default_token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiUGJMS1lrOHN1YmNHSGV5SkpWdEVZVzdBUWlWM0s1amYifQ.41863xyhty5AQjrCZFHjWC9FCakvRNsChQmEGzbu2PM
   token_header: Authorization
   token_prefix: 'Bearer '
 test_server:
   url: http://120.79.173.8:8201
-  # 多服务配置
   services:
     maiban-user:
       url: http://120.79.173.8:8201/maiban-user
-      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiR3Fta2dBZkZxQ0xkaXpGR2RoODA5cnhrUVd4QU5FS1kifQ._QjoN-PZbr02HT13WyWh2QxilfwIhKK8E1lOGk5GExI
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiZE5oemIzQ3Vlb3JtdkFkNGhJTWsyM1l4cGZXd2dDNloifQ.HZDXUR43D2j7LE8vpUR-HMlYj8zszzblUu2EVkW5iYA
     maiban-nurse:
       url: http://120.79.173.8:8201/maiban-nurse
-      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiZUs1T0luZ0lTNDhBYjdKbWZZSmhsTmVZcXphZGNwSzUifQ.dTxwL2l4RxgocD-7L2DZoGJqYxQe7WIqjfQkqb7yJ0g
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiN21XYW9Seks0Q1k0cXpoME42Zmt0dEdVWmdvZEZYWHAifQ.De4UzzoJs7E1YUxO6RijmDJYq6EoGiFSHFSoHVgaNMU
     maiban-auth:
       url: http://120.79.173.8:8201/maiban-auth
       token: ${MAIBAN_AUTH_TOKEN}
     maiban-admin:
       url: http://120.79.173.8:8201/maiban-admin
-      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjMsInJuU3RyIjoiSFR3UXlhME5BRlNXWUc3cjRjbHh5aE12TjV3ZnhGbnUifQ.wfuAnF52BWo30wXrQ0aQxovKXJLYeZfbwA4pNKbIPHk
-  # 目录到服务映射
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjMsInJuU3RyIjoiTXF6a016SzZGblg2ZFZpcXlxZ1BSYjI3d01qc0xSN2MifQ.qRnNS0AR91Wh8-Wx1LjeK64AkX6Nkwh6Jw0eLY8Y-6A
   directory_mapping:
     user: maiban-user
     nurse: maiban-nurse

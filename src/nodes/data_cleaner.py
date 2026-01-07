@@ -697,14 +697,43 @@ class DataCleaner:
         description = interface.get('endpoint_description', '')
         parameters = interface.get('request_parameters', [])
         response_schema = interface.get('response_schema', {})
+        source_file = interface.get('source_file', '')
 
         # 获取测试服务器地址
         base_url = self.config.get('test_server', {}).get('url', 'http://localhost:8201')
-        full_url = f"{base_url}{path}"
+
+        # 从source_file提取服务目录，映射到服务前缀
+        directory_mapping = self.config.get('test_server', {}).get('directory_mapping', {})
+        service_prefix = ''
+
+        if source_file:
+            # 从路径中提取目录名，如 "api_documents/admin/..." -> "admin"
+            import os
+            source_dir = os.path.basename(os.path.dirname(source_file))
+            service_prefix = directory_mapping.get(source_dir, '')
+
+        # 构建完整URL
+        if service_prefix:
+            full_url = f"{base_url}/{service_prefix}{path}"
+        else:
+            full_url = f"{base_url}{path}"
 
         # 分离 body 参数和 query 参数
         body_params = [p for p in parameters if p.get('in') == 'body']
         query_params = [p for p in parameters if p.get('in') != 'body']
+
+        # 构建所有参数的默认值（用于测试用例）
+        all_params_default = {}
+        for p in parameters:
+            param_name = p.get('name', '')
+            param_type = p.get('type', 'string')
+            example = p.get('example', '')
+            if param_type == 'boolean':
+                all_params_default[param_name] = False if example == '' else example
+            elif param_type in ['integer', 'number']:
+                all_params_default[param_name] = 0 if example == '' else example
+            else:
+                all_params_default[param_name] = '' if example == '' else example
 
         # 构建 body 参数的示例值（用于 POST 请求的完整 body）
         body_example = {}
@@ -744,15 +773,27 @@ class DataCleaner:
         # 生成详细的用例要求队列
         entries = []
 
+        # 导入 json 模块（统一在一个地方导入）
+        import json as json_module
+
         # 判断是否是 POST/PUT/PATCH 请求（使用 body）
         use_body = method in ['POST', 'PUT', 'PATCH'] and body_params
 
         # 构建完整 body 的 JSON 字符串
         if use_body:
-            import json as json_module
             body_json_str = json_module.dumps(body_example, ensure_ascii=False)
         else:
             body_json_str = '{}'
+
+        def _build_params_with_default(override_param: str = None, override_value = None) -> str:
+            """构建包含所有参数的JSON字符串，被测参数使用指定值，其他参数使用默认值"""
+            test_params = all_params_default.copy()
+            if override_param:
+                test_params[override_param] = override_value
+            # 移除 body 参数（只保留 query 参数）
+            for p in body_params:
+                test_params.pop(p.get('name'), None)
+            return json_module.dumps(test_params, ensure_ascii=False)
 
         # ===== 有参数的接口 =====
         if params_desc:
@@ -782,12 +823,11 @@ class DataCleaner:
                         test_body[param_name] = p['example'] if p['example'] else param_val
                         request_body_str = json_module.dumps(test_body, ensure_ascii=False)
                         request_part = f'"body":{request_body_str}'
-                        other_params = ''
                     else:
-                        # GET/DELETE: 使用 query params
+                        # GET/DELETE: 使用 query params，包含所有参数
+                        params_json = _build_params_with_default(param_name, p['example'])
                         request_body_str = '{}'
-                        request_part = f'"params":{{"{param_name}":{json_param_val}}}'
-                        other_params = ''
+                        request_part = f'"params":{params_json}'
 
                     entries.append({
                         'case_id': f'VEL_{param_name.upper()[:8]}_001',
@@ -811,7 +851,9 @@ class DataCleaner:
                             'path': path,
                             'summary': summary,
                             'description': description,
-                            'response_fields': self._get_response_fields(response_schema)
+                            'response_fields': self._get_response_fields(response_schema),
+                            'is_required': False,  # 有效值测试，期望服务器成功处理
+                            'param_name': param_name
                         }
                     })
 
@@ -822,7 +864,9 @@ class DataCleaner:
                         request_body_str = json_module.dumps(test_body, ensure_ascii=False)
                         request_part = f'"body":{request_body_str}'
                     else:
-                        request_part = f'"params":{{"{param_name}":""}}'
+                        # GET/DELETE: 使用 query params，包含所有参数
+                        params_json = _build_params_with_default(param_name, "")
+                        request_part = f'"params":{params_json}'
 
                     entries.append({
                         'case_id': f'INV_{param_name.upper()[:8]}_001',
@@ -846,7 +890,9 @@ class DataCleaner:
                             'path': path,
                             'summary': summary,
                             'description': description,
-                            'response_fields': self._get_response_fields(response_schema)
+                            'response_fields': self._get_response_fields(response_schema),
+                            'is_required': True,  # 标记为必填参数
+                            'param_name': param_name
                         }
                     })
 
@@ -858,7 +904,9 @@ class DataCleaner:
                             request_body_str = json_module.dumps(test_body, ensure_ascii=False)
                             request_part = f'"body":{request_body_str}'
                         else:
-                            request_part = f'"params":{{"{param_name}":"abc"}}'
+                            # GET/DELETE: 使用 query params，包含所有参数
+                            params_json = _build_params_with_default(param_name, "abc")
+                            request_part = f'"params":{params_json}'
 
                         entries.append({
                             'case_id': f'INV_{param_name.upper()[:8]}_002',
@@ -898,7 +946,9 @@ class DataCleaner:
                             request_body_str = json_module.dumps(test_body, ensure_ascii=False)
                             request_part = f'"body":{request_body_str}'
                         else:
-                            request_part = f'"params":{{"{param_name}":{boundary_val}}}'
+                            # GET/DELETE: 使用 query params，包含所有参数
+                            params_json = _build_params_with_default(param_name, boundary_val)
+                            request_part = f'"params":{params_json}'
 
                         entries.append({
                             'case_id': case_id_bnd,
@@ -943,7 +993,9 @@ class DataCleaner:
                         request_body_str = json_module.dumps(test_body, ensure_ascii=False)
                         request_part = f'"body":{request_body_str}'
                     else:
-                        request_part = f'"params":{{"{param_name}":{json_param_val}}}'
+                        # GET/DELETE: 使用 query params，包含所有参数
+                        params_json = _build_params_with_default(param_name, p['example'])
+                        request_part = f'"params":{params_json}'
 
                     entries.append({
                         'case_id': f'VEL_{param_name.upper()[:8]}_OPT',
@@ -967,7 +1019,50 @@ class DataCleaner:
                             'path': path,
                             'summary': summary,
                             'description': description,
-                            'response_fields': self._get_response_fields(response_schema)
+                            'response_fields': self._get_response_fields(response_schema),
+                            'is_required': False,  # 标记为可选参数
+                            'param_name': param_name
+                        }
+                    })
+
+                    # 5.5 非必填参数空值测试（宽容处理）
+                    # 非必填参数传空值时，服务器可使用默认值，返回成功也判 PASS
+                    is_body_param = param_in == 'body' and use_body
+                    if is_body_param:
+                        test_body = body_example.copy()
+                        test_body[param_name] = ""
+                        request_body_str = json_module.dumps(test_body, ensure_ascii=False)
+                        request_part = f'"body":{request_body_str}'
+                    else:
+                        # GET/DELETE: 使用 query params，包含所有参数
+                        params_json = _build_params_with_default(param_name, "")
+                        request_part = f'"params":{params_json}'
+
+                    entries.append({
+                        'case_id': f'INV_{param_name.upper()[:8]}_OPT',
+                        'title': f'{param_name}可选参数空值测试',
+                        'description': f'{summary}接口，{param_name}({param_type})可选参数使用空字符串',
+                        'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试参数: {param_name} ({param_type}, 可选)
+- 使用空值: ""
+- 描述: {p['desc'] or "无"}
+
+请生成1个测试用例JSON：
+{{"case_id":"INV_{param_name.upper()[:8]}_OPT","title":"{param_name}可选参数空值测试","category":"invalid_eq","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":200,"expect_data_exists":true}}}}]''',
+                        'context': {
+                            'method': method,
+                            'path': path,
+                            'summary': summary,
+                            'description': description,
+                            'response_fields': self._get_response_fields(response_schema),
+                            'is_required': False,  # 标记为可选参数，宽容处理
+                            'param_name': param_name
                         }
                     })
 
@@ -993,7 +1088,9 @@ class DataCleaner:
                             request_body_str = json_module.dumps(test_body, ensure_ascii=False)
                             request_part = f'"body":{request_body_str}'
                         else:
-                            request_part = f'"params":{{"{param_name}":{json_enum_val}}}'
+                            # GET/DELETE: 使用 query params，包含所有参数
+                            params_json = _build_params_with_default(param_name, enum_val)
+                            request_part = f'"params":{params_json}'
 
                         entries.append({
                             'case_id': case_id_enum,
@@ -1017,7 +1114,9 @@ class DataCleaner:
                                 'path': path,
                                 'summary': summary,
                                 'description': description,
-                                'response_fields': self._get_response_fields(response_schema)
+                                'response_fields': self._get_response_fields(response_schema),
+                                'is_required': p.get('required', False),
+                                'param_name': param_name
                             }
                         })
 
@@ -1076,9 +1175,11 @@ class DataCleaner:
                             request_body_str = json_module.dumps(test_body, ensure_ascii=False)
                             request_part = f'"body":{request_body_str}'
                         else:
+                            # GET/DELETE: 使用 query params，包含所有参数
                             # URL编码特殊字符
                             encoded_value = urllib.parse.quote(exc['value'])
-                            request_part = f'"params":{{"{param_name}":"{encoded_value}"}}'
+                            params_json = _build_params_with_default(param_name, encoded_value)
+                            request_part = f'"params":{params_json}'
 
                         entries.append({
                             'case_id': f'ABN_{param_name.upper()[:6]}_{exc["case_id_suffix"]}',
@@ -1104,7 +1205,10 @@ class DataCleaner:
                                 'summary': summary,
                                 'description': description,
                                 'response_fields': self._get_response_fields(response_schema),
-                                'is_abnormal': True
+                                'is_abnormal': True,
+                                'is_required': p.get('required', False),
+                                'param_name': param_name,
+                                'attack_type': exc['type']
                             }
                         })
 
@@ -1139,7 +1243,9 @@ class DataCleaner:
                             'path': path,
                             'summary': summary,
                             'description': description,
-                            'response_fields': self._get_response_fields(response_schema)
+                            'response_fields': self._get_response_fields(response_schema),
+                            'is_required': True,  # 标记为必填参数
+                            'param_name': param_name
                         }
                     })
 
