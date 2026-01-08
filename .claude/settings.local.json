@@ -20,7 +20,9 @@
       "Bash(cd:*)",
       "Bash(find:*)",
       "Bash(tee:*)",
-      "Bash(set:*)"
+      "Bash(set:*)",
+      "Bash(Select-Object Count, Name \")",
+      "Bash(python -c:*)"
     ]
   }
 }

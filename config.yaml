@@ -1,13 +1,13 @@
 llm:
   provider: minimax
-  model: abab6.5-chat
-  api_key: sk-api-gn-oSccNbRLt2UmGsiNmDna2rjNnktIUBK6AnZFQZMqy-7FbTILZIxb2Oki_iwXEdLD_ajD7Im1pC1lR_1IK1HvGV2F-_9sXYrOkGCs7vczqxikysy0g3II
+  model: MiniMax-M2.1
+  api_key: sk-api-t6lQ-SFTmkc1T1dRJGGnGjiptqGq1jL0DsoQTC1ZuysfXPye7C2foRrlt1-ogy__lX82IHOgtZGqoLD9_ZE9R5ubh1IXBuBJL5MUoCrITtxngrsjFDra94c
   
   base_url: https://api.minimax.chat/v1/chat/completions
   limits:
     max_output_tokens: 8192
     soft_limit: true
-    no_cache: true
+    no_cache: false
 auth:
   default_token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiUGJMS1lrOHN1YmNHSGV5SkpWdEVZVzdBUWlWM0s1amYifQ.41863xyhty5AQjrCZFHjWC9FCakvRNsChQmEGzbu2PM
   token_header: Authorization
@@ -17,16 +17,16 @@ test_server:
   services:
     maiban-user:
       url: http://120.79.173.8:8201/maiban-user
-      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiZE5oemIzQ3Vlb3JtdkFkNGhJTWsyM1l4cGZXd2dDNloifQ.HZDXUR43D2j7LE8vpUR-HMlYj8zszzblUu2EVkW5iYA
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiZFljYVU0MDl3a2NzZVdZODlhOHY3eG15YWRYUFc1cHEifQ.XvS0owL1D-lHmcz-XQ1GIhNnKiDQP0Inai4PznDJzZA
     maiban-nurse:
       url: http://120.79.173.8:8201/maiban-nurse
-      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiN21XYW9Seks0Q1k0cXpoME42Zmt0dEdVWmdvZEZYWHAifQ.De4UzzoJs7E1YUxO6RijmDJYq6EoGiFSHFSoHVgaNMU
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiMGNVVk5iZEUzWElHT0ttNFM1VHB1elppbzJrODFhbnAifQ.ApsLWU_97DqGPddDI3FY2qsPidAkBhjOkh5qF1pSjN0
     maiban-auth:
       url: http://120.79.173.8:8201/maiban-auth
       token: ${MAIBAN_AUTH_TOKEN}
     maiban-admin:
       url: http://120.79.173.8:8201/maiban-admin
-      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjMsInJuU3RyIjoiTXF6a016SzZGblg2ZFZpcXlxZ1BSYjI3d01qc0xSN2MifQ.qRnNS0AR91Wh8-Wx1LjeK64AkX6Nkwh6Jw0eLY8Y-6A
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjMsInJuU3RyIjoiZWRmQTFUTkI0OHFsbDVDMXJhY0FSY3EwcmUzUFZQaGoifQ.Awwwm9AvI1tKQSXRmQDItY5_KclO64kzSi432yMG6c8
   directory_mapping:
     user: maiban-user
     nurse: maiban-nurse

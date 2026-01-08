@@ -297,38 +297,41 @@ params 必须包含 API 文档中的全部参数：
 
 # 任务：生成第 {idx} 个边界值测试用例
 
-## 边界值设计要求（根据API文档中的example值设计）
-根据API文档中该参数的example值推导边界值：
+## 边界值设计要求（根据API文档中该参数的example值设计）
+**重要**：必须根据 {param_name} 参数在API文档中定义的 example 值来设计边界值。
 
-### 数值类型参数（example为数字）
-- 测试 example-1、example、example+1
-- 最大整数值边界
+### 数值类型参数（integer/number类型，example为数字）
+根据example值计算边界值：
+- 如果 example > 0：测试 example-1（小于最小有效值）、example+1（大于最大有效值）
+- 如果 example = 0：测试 -1（负数边界）
+- 浮点边界：测试 0.01、-0.01 或 example的浮点精度
+- 超出范围：测试 example*10（超大数）或 -example（负数）
 
-### 字符串类型参数（example为字符串）
-- 单字符边界：""（空字符串属于等价类无效，此处不做）
-- 长度边界：测试 example 长度、example 长度±1
-- 最大长度边界：测试超长字符串
+### 字符串类型参数（string类型，example为字符串）
+根据example值计算边界值：
+- 长度边界：测试 1字符、example长度+100字符、example长度×2字符
+- 超长字符串：测试 2000字符或更长（超过一般API限制）
+- 特殊字符：测试换行符、Tab符、Unicode字符
 
-### 枚举类型参数（example在枚举列表中）
+### 枚举类型参数（enum类型）
 - 测试第一个枚举值
 - 测试最后一个枚举值
-- 测试枚举边界
 
 ### 分页/翻页参数
 - 测试 page=1（首页）
-- 测试 page=最大页码
-- 测试 pageSize=最小值/最大值
+- 测试 pageSize=1（最小值）、pageSize=100（最大值）
+- 测试 pageSize=0、pageSize=-1（无效边界）
 
 ## params 构建规则
 params 必须包含 API 文档中的全部参数：
-- 目标测试参数 {param_name}：设置为边界值
+- 目标测试参数 {param_name}：根据上述规则和example值计算边界值
 - 其他所有参数：使用API文档中该参数定义的 example 值（不要改变）
 
 ## 用例命名规则
-用例标题应描述具体的业务场景：
-- 分页类："首页查询"、"尾页查询"、"最大页码"
-- 数值类："超出范围"、"最大边界值"
-- 字符串类："超长字符串"
+用例标题应描述具体的业务场景和具体值：
+- 数值类："[参数名]为example-1"（显示具体计算值）、"[参数名]为负数"、"[参数名]为超大数"
+- 字符串类："[参数名]为超长字符串"、"[参数名]为2000字符"
+- 分页类："pageSize为1"、"pageSize为100"
 
 只返回 1 个用例的JSON对象，不要其他文字。
 """
@@ -434,6 +437,12 @@ params 必须包含 API 文档中的全部参数：
 - 空对象：{}、空数组：[]
 - 深层嵌套结构
 
+### 4. 参数值混乱/错位测试（跨类型赋值）
+- 数值型参数传入字符串：将String类型参数的example值赋给Number类型参数
+- 字符串型参数传入数值：将Integer类型参数的example值赋给String类型参数
+- 枚举值错位：将枚举A的example值赋给枚举B类型的参数
+- 目的：测试API是否正确校验参数类型和值的对应关系
+
 ## params 构建规则
 params 必须包含 API 文档中的全部参数：
 - 目标测试参数 {param_name}：设置为上述异常值之一
@@ -444,6 +453,7 @@ params 必须包含 API 文档中的全部参数：
 - 认证异常："无认证请求"、"无效Token"、"过期Token"
 - 安全测试："XSS注入测试"、"SQL注入测试"、"HTML编码测试"
 - 特殊值："null值测试"、"空对象测试"
+- 参数错位："{参数名}参数接收{错误类型}值"、"类型不匹配测试"
 
 只返回 1 个用例的JSON对象，不要其他文字。
 """
@@ -618,25 +628,87 @@ params 必须包含 API 文档中的全部参数：
             }
 
         elif category == 'boundary':
-            # 边界值 - 测试零值
-            first_numeric_param = None
-            for param_name, param_info in params_info.items():
-                if param_info.get('type') in ['integer', 'number']:
-                    first_numeric_param = param_name
-                    break
+            # 边界值 - 根据example值计算边界值
+            numeric_params = [(i, params_info.get(i, {})) for i in param_names if params_info.get(i, {}).get('type') in ['integer', 'number']]
+            string_params = [(i, params_info.get(i, {})) for i in param_names if params_info.get(i, {}).get('type') == 'string']
 
-            if first_numeric_param:
-                boundary_values = [0, -1]
-                value = boundary_values[index % len(boundary_values)]
-                titles = {0: "为零值", -1: "为负数"}
-                # 合并必填参数和目标参数
+            # 边界值类型循环：example-1、example+1、负数、超大数、超长字符串
+            boundary_types = ['example_minus_1', 'example_plus_1', 'negative', 'big', 'long']
+            boundary_type = boundary_types[index % len(boundary_types)]
+
+            if boundary_type in ['example_minus_1', 'example_plus_1', 'negative', 'big'] and numeric_params:
+                # 数值类型边界值：根据example计算
+                param_name, param_info = numeric_params[0]
+                example = param_info.get('example')
+
+                if example is not None:
+                    try:
+                        example_val = float(example)
+                        if boundary_type == 'example_minus_1':
+                            value = example_val - 1
+                            title_suffix = f"为{example_val-1}"
+                        elif boundary_type == 'example_plus_1':
+                            value = example_val + 1
+                            title_suffix = f"为{example_val+1}"
+                        elif boundary_type == 'negative':
+                            value = -1 if example_val >= 0 else example_val * 2
+                            title_suffix = "为负数"
+                        else:
+                            value = example_val * 10 if example_val > 0 else 999999999
+                            title_suffix = "为超大数"
+                    except (ValueError, TypeError):
+                        value = 0
+                        title_suffix = "为零"
+                else:
+                    # 无example时使用默认值
+                    if boundary_type == 'negative':
+                        value = -1
+                        title_suffix = "为负数"
+                    elif boundary_type == 'big':
+                        value = 999999999
+                        title_suffix = "为超大数"
+                    else:
+                        value = 0
+                        title_suffix = "为零"
+
                 test_params = required_params.copy()
-                test_params[first_numeric_param] = value
+                test_params[param_name] = value
                 return {
                     "case_id": case_id,
-                    "title": f"{first_numeric_param}{titles.get(value, '')}",
+                    "title": f"{param_name}{title_suffix}",
                     "category": category,
-                    "description": f"补充用例：{first_numeric_param}{titles.get(value, '')}",
+                    "description": f"补充用例：{param_name}{title_suffix}",
+                    "priority": "P2",
+                    "request": {
+                        "method": http_method,
+                        "url": full_url,
+                        "headers": {"Content-Type": "application/json"},
+                        "params": test_params,
+                    },
+                    "expected": {
+                        "status_code": 400,
+                        "response": {"message": "参数错误"}
+                    }
+                }
+            elif boundary_type == 'long' and string_params:
+                # 字符串类型边界值：根据example长度计算
+                param_name, param_info = string_params[0]
+                example = param_info.get('example')
+
+                if example and isinstance(example, str):
+                    example_len = len(example)
+                    long_len = max(example_len + 100, example_len * 2, 2000)
+                else:
+                    long_len = 2000
+
+                long_string = "a" * long_len
+                test_params = required_params.copy()
+                test_params[param_name] = long_string
+                return {
+                    "case_id": case_id,
+                    "title": f"{param_name}为{long_len}字符",
+                    "category": category,
+                    "description": f"补充用例：{param_name}为{long_len}字符",
                     "priority": "P2",
                     "request": {
                         "method": http_method,
@@ -886,6 +958,7 @@ params 必须包含 API 文档中的全部参数：
         # ========== 第一批：等价类 + 边界值 ==========
         # 构建输出格式字符串（避免嵌套 f-string 语法错误）
         batch1_stats = f'"equivalence": {min(counts.get("equivalence", 5), 5)}, "boundary": {counts.get("boundary", 8)}'
+        boundary_count = counts.get('boundary', 8)
 
         # 根据是否有请求参数选择不同的提示词
         if has_request_params:
@@ -911,17 +984,33 @@ params 必须包含 API 文档中的全部参数：
    - 标题: "[参数名]设置为超长字符串"
 
 ## 边界值用例设计（每个参数1个）
-根据参数类型选择边界值：
-- 枚举类型：使用枚举值
-- 数值类型：使用0、1等边界值
-- 字符串类型：使用空字符串
-- 标题: "[参数名]设置为[具体值]"
+**重要**：根据API文档中每个参数的example值计算边界值。
+
+**必须生成 exactly {boundary_count} 个边界值用例**，不要少于或多于这个数量。
+
+### 数值类型参数（integer/number，根据example值计算）
+- 如果 example > 0：测试 example-1（小于最小）、example+1（大于最大）
+- 如果 example = 0：测试 -1（负数边界）
+- 浮点边界：测试 0.01、-0.01 或 example的精度
+- 超大数：测试 example*10 或 999999999
+
+### 字符串类型参数（string，根据example长度计算）
+- 长度边界：测试 1字符、example长度+100字符、example长度×2字符
+- 超长字符串：测试 2000字符或更长
+
+### 枚举类型参数（enum）
+- 测试第一个枚举值
+- 测试最后一个枚举值
+
+### 分页参数（page/pageSize）
+- page：测试 page=1、page=最大页码+1
+- pageSize：测试 pageSize=1（最小）、pageSize=100（最大）、pageSize=0、pageSize=-1
 
 ## 重要规则
 1. **每个用例的params必须包含所有参数**
 2. **无效/边界测试只改变目标参数的值，其他参数保持有效值**
 3. **必须为每个参数生成至少1个等价类用例和1个边界值用例**
-4. **字符串类型参数需额外测试超长字符串**
+4. **边界值必须基于API文档中的example值计算，不是硬编码**
 
 ## 输出格式
 {{"test_cases": [所有用例], "statistics": {{{batch1_stats}}}}}
@@ -972,6 +1061,7 @@ Expected: status_code=200, response.data 存在即可
 ## 异常流用例要求
 - 必填参数缺失: 省略该参数（不要传null），标题"[参数名]缺失"
 - 类型错误: 数值参数传入非数字类型，标题"[参数名]设置为非数字类型"
+- **参数错位/混乱**: 将String类型参数的example值赋给Number类型参数，或将Number类型参数的example值赋给String类型参数，测试API是否正确校验参数类型对应关系，标题"[参数名]参数接收[错误类型]值"
 
 ## 输出格式
 {{"test_cases": [所有用例], "statistics": {{{batch2_stats}}}}}
@@ -1014,9 +1104,11 @@ Expected: status_code=200, response.data 存在即可
 
         try:
             # 第一批：等价类 + 边界值
+            # 格式化提示词，替换边界值数量
+            batch1_prompt_formatted = batch1_prompt.format(boundary_count=boundary_count)
             result1 = client.structured_output(
                 self.system_prompt,
-                batch1_prompt,
+                batch1_prompt_formatted,
                 "返回包含test_cases数组的JSON",
                 limit_type='test_generate',
                 phase=f"测试用例生成-第一批-{endpoint_path}"
@@ -1031,6 +1123,9 @@ Expected: status_code=200, response.data 存在即可
             if batch1_cases:
                 all_cases.extend(batch1_cases)
                 print(f"  -> 第一批完成: {len(batch1_cases)} 个用例")
+                # 验证边界值用例数量
+                batch1_boundary = [c for c in batch1_cases if c.get('category') == 'boundary']
+                print(f"    其中边界值用例: {len(batch1_boundary)} 个")
         except Exception as e:
             print(f"  -> 第一批失败，使用备用生成: {e}")
             all_cases.extend(self._generate_fallback_batch(api_data, counts, ['equivalence', 'boundary']))
@@ -1064,7 +1159,154 @@ Expected: status_code=200, response.data 存在即可
 
         # 修复URL
         all_cases = self._fix_case_urls(all_cases, api_data)
+        # 重新生成无效用例
+        all_cases = self._regenerate_invalid_cases(all_cases, api_data)
+        # 补充缺失的边界值用例（负数、浮点、超长字符串）
+        all_cases = self._supplement_boundary_cases(all_cases, api_data)
         return all_cases
+
+    def _supplement_boundary_cases(self, test_cases: List[Dict[str, Any]], api_data: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """补充缺失的边界值用例
+
+        确保边界值用例包含：
+        - 负数边界
+        - 浮点边界
+        - 超长字符串边界
+
+        Args:
+            test_cases: 已有测试用例列表
+            api_data: API 数据字典
+
+        Returns:
+            补充后的测试用例列表
+        """
+        print(f"    DEBUG: _supplement_boundary_cases 被调用，测试用例总数: {len(test_cases)}")
+
+        # 统计已有的边界值用例类型
+        boundary_cases = [c for c in test_cases if c.get('category') == 'boundary']
+        existing_titles = [c.get('title', '') for c in boundary_cases]
+
+        # DEBUG: 打印现有边界值用例
+        if boundary_cases:
+            print(f"    DEBUG: 现有边界值用例: {len(boundary_cases)}个")
+            for t in existing_titles[:5]:
+                print(f"      - {t}")
+
+        # 需要补充的边界值类型
+        needed_types = []
+        if not any('负数' in t or t.endswith('-1') for t in existing_titles):
+            needed_types.append('negative')
+        if not any('浮点' in t or '0.01' in t for t in existing_titles):
+            needed_types.append('float')
+        if not any('超长' in t or '2000' in t for t in existing_titles):
+            needed_types.append('long')
+
+        print(f"    DEBUG: 需要补充的边界值类型: {needed_types}")
+
+        if not needed_types:
+            return test_cases
+
+        # 获取API信息
+        endpoint_path = api_data.get('endpoint_path', '')
+        http_method = api_data.get('http_method', '').upper()
+        request_params = api_data.get('request_parameters', {})
+        params_info = self._extract_params_for_templates(request_params)
+        param_names = list(params_info.keys())
+
+        # 获取基础URL
+        base_url = getattr(self, 'current_base_url', self.base_url).rstrip('/')
+        config_base_path = self.config.get('llm', {}).get('base_path', '')
+        full_path = config_base_path.rstrip('/') + '/' + endpoint_path.lstrip('/') if config_base_path else endpoint_path
+        full_url = f"{base_url}{full_path}"
+
+        # 获取有效的必填参数
+        required_params = self._get_required_params_with_examples(params_info)
+
+        # 生成补充用例
+        supplemented = []
+        case_num = len(boundary_cases) + 1
+
+        for needed in needed_types:
+            if needed == 'negative' and param_names:
+                # 负数边界：找数值类型参数
+                for pn in param_names:
+                    ptype = params_info.get(pn, {}).get('type', '')
+                    if ptype in ['integer', 'number']:
+                        test_params = required_params.copy()
+                        test_params[pn] = -1
+                        supplemented.append({
+                            "case_id": f"BOU{case_num:03d}",
+                            "title": f"{pn}为负数",
+                            "category": "boundary",
+                            "request": {
+                                "method": http_method,
+                                "url": full_url,
+                                "headers": {"Content-Type": "application/json"},
+                                "params": test_params
+                            },
+                            "expected": {
+                                "status_code": 400,
+                                "response": {"message": "参数错误"}
+                            }
+                        })
+                        case_num += 1
+                        break
+
+            elif needed == 'float' and param_names:
+                # 浮点边界：找数值类型参数
+                for pn in param_names:
+                    ptype = params_info.get(pn, {}).get('type', '')
+                    if ptype in ['integer', 'number']:
+                        test_params = required_params.copy()
+                        test_params[pn] = 0.01
+                        supplemented.append({
+                            "case_id": f"BOU{case_num:03d}",
+                            "title": f"{pn}为浮点数0.01",
+                            "category": "boundary",
+                            "request": {
+                                "method": http_method,
+                                "url": full_url,
+                                "headers": {"Content-Type": "application/json"},
+                                "params": test_params
+                            },
+                            "expected": {
+                                "status_code": 400,
+                                "response": {"message": "参数错误"}
+                            }
+                        })
+                        case_num += 1
+                        break
+
+            elif needed == 'long' and param_names:
+                # 超长字符串边界：找字符串类型参数
+                for pn in param_names:
+                    ptype = params_info.get(pn, {}).get('type', '')
+                    if ptype == 'string':
+                        test_params = required_params.copy()
+                        test_params[pn] = "a" * 2000
+                        supplemented.append({
+                            "case_id": f"BOU{case_num:03d}",
+                            "title": f"{pn}为2000字符",
+                            "category": "boundary",
+                            "request": {
+                                "method": http_method,
+                                "url": full_url,
+                                "headers": {"Content-Type": "application/json"},
+                                "params": test_params
+                            },
+                            "expected": {
+                                "status_code": 400,
+                                "response": {"message": "参数错误"}
+                            }
+                        })
+                        case_num += 1
+                        break
+
+        if supplemented:
+            print(f"  -> 补充边界值用例: {len(supplemented)}个 ({', '.join(needed_types)})")
+            test_cases.extend(supplemented)
+
+        return test_cases
 
     def _generate_fallback_batch(
         self,
@@ -1152,10 +1394,73 @@ Expected: status_code=200, response.data 存在即可
 
                 elif cat == 'boundary':
                     ptype = param_info.get('type', 'string')
-                    value = 0 if ptype in ['integer', 'number'] else ""
+                    example = param_info.get('example')
+                    # 根据类型和example值计算边界值
+                    if ptype in ['integer', 'number']:
+                        # 数值类型：根据example值计算边界值
+                        if example is not None:
+                            try:
+                                example_val = float(example)
+                                if example_val > 0:
+                                    # example > 0：测试 example-1, example+1
+                                    boundary_modes = ['example_minus_1', 'example_plus_1', 'negative', 'big']
+                                    mode = boundary_modes[idx % len(boundary_modes)]
+                                    if mode == 'example_minus_1':
+                                        value = example_val - 1
+                                        title = f"{param_name}为{example_val-1}"
+                                    elif mode == 'example_plus_1':
+                                        value = example_val + 1
+                                        title = f"{param_name}为{example_val+1}"
+                                    elif mode == 'negative':
+                                        value = -1
+                                        title = f"{param_name}为负数"
+                                    else:
+                                        value = example_val * 10 if example_val > 0 else 999999999
+                                        title = f"{param_name}为超大数"
+                                elif example_val == 0:
+                                    # example = 0：测试负数
+                                    value = -1
+                                    title = f"{param_name}为负数"
+                                else:
+                                    # example < 0：测试正数边界
+                                    value = abs(example_val) + 1
+                                    title = f"{param_name}为{value}"
+                            except (ValueError, TypeError):
+                                value = 0
+                                title = f"{param_name}为零"
+                        else:
+                            # 无example时使用默认值
+                            boundary_modes = ['negative', 'zero', 'float', 'big']
+                            mode = boundary_modes[idx % len(boundary_modes)]
+                            if mode == 'negative':
+                                value = -1
+                                title = f"{param_name}为负数"
+                            elif mode == 'zero':
+                                value = 0
+                                title = f"{param_name}为零"
+                            elif mode == 'float':
+                                value = 0.01
+                                title = f"{param_name}为浮点数"
+                            else:
+                                value = 999999999
+                                title = f"{param_name}为超大数"
+                    else:
+                        # 字符串类型：根据example长度计算
+                        if example and isinstance(example, str):
+                            example_len = len(example)
+                            if example_len > 0:
+                                # example长度+100 或 example长度×2
+                                long_len = max(example_len + 100, example_len * 2)
+                            else:
+                                long_len = 2000
+                            value = "a" * long_len
+                            title = f"{param_name}为{long_len}字符"
+                        else:
+                            value = "a" * 2000
+                            title = f"{param_name}为2000字符"
                     test_cases.append({
                         "case_id": f"BOU{case_num['boundary']:03d}",
-                        "title": f"{param_name}设为边界值",
+                        "title": title,
                         "category": "boundary",
                         "request": {"method": http_method, "url": full_url, "headers": {"Content-Type": "application/json"}, "params": {param_name: value}},
                         "expected": {"status_code": 200, "response": {"data": "exists"}}
@@ -2040,6 +2345,229 @@ Expected: status_code=200, response.data 存在即可
             fixed_cases.append(case)
 
         return fixed_cases
+
+    def _regenerate_invalid_cases(self, test_cases: List[Dict[str, Any]], api_data: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """重新生成无效的测试用例
+
+        识别无效用例并重新生成有效的替换用例：
+        - request.url 为空或 "None"
+        - request.params 为 None
+        - request 字段缺失或不完整
+
+        Args:
+            test_cases: 测试用例列表
+            api_data: API 数据字典
+
+        Returns:
+            包含有效用例的列表（无效用例已被重新生成）
+        """
+        import re
+
+        endpoint_path = api_data.get('endpoint_path', '')
+        http_method = api_data.get('http_method', '').upper()
+        request_params = api_data.get('request_parameters', {})
+        params_info = self._extract_params_for_templates(request_params)
+        param_names = list(params_info.keys())
+
+        # 获取基础URL
+        base_url = getattr(self, 'current_base_url', self.base_url).rstrip('/')
+        config_base_path = self.config.get('llm', {}).get('base_path', '')
+        full_path = config_base_path.rstrip('/') + '/' + endpoint_path.lstrip('/') if config_base_path else endpoint_path
+        full_url = f"{base_url}{full_path}"
+
+        # 提取路径参数
+        path_params = {}
+        for pn in re.findall(r'\{(\w+)\}', endpoint_path):
+            path_params[pn] = '123' if 'Id' in pn or 'id' in pn else 'value'
+        for pn, pv in path_params.items():
+            full_url = full_url.replace(f'{{{pn}}}', str(pv))
+
+        valid_cases = []
+        invalid_count = {'url_empty': 0, 'url_none': 0, 'params_none': 0, 'missing_request': 0}
+        regenerated_cases = []
+
+        for idx, case in enumerate(test_cases):
+            case = dict(case)
+            request = case.get('request', {})
+            case_id = case.get('case_id', f'UNK{idx:03d}')
+            title = case.get('title', '')
+            category = case.get('category', '')
+
+            is_invalid = False
+
+            # 检查 request 是否存在
+            if not request or not isinstance(request, dict):
+                invalid_count['missing_request'] += 1
+                is_invalid = True
+            else:
+                url = request.get('url', '')
+                params = request.get('params')
+
+                # 检查 URL 是否为空
+                if not url or url == '':
+                    invalid_count['url_empty'] += 1
+                    is_invalid = True
+                # 检查 URL 是否为 "None" 字符串
+                elif url == 'None':
+                    invalid_count['url_none'] += 1
+                    is_invalid = True
+                # 检查 params 是否为 None
+                elif params is None:
+                    invalid_count['params_none'] += 1
+                    is_invalid = True
+
+            if is_invalid:
+                # 重新生成有效用例
+                regenerated = self._regenerate_single_case(
+                    case_id=case_id,
+                    title=title,
+                    category=category,
+                    full_url=full_url,
+                    params_info=params_info,
+                    param_names=param_names,
+                    idx=idx,
+                    invalid_count=invalid_count
+                )
+                if regenerated:
+                    regenerated_cases.append(regenerated)
+            else:
+                # 用例有效，直接添加
+                valid_cases.append(case)
+
+        # 打印统计
+        total_invalid = sum(invalid_count.values())
+        if total_invalid > 0:
+            print(f"  -> 重新生成 {total_invalid} 个无效用例 (URL空:{invalid_count['url_empty']}, URL='None':{invalid_count['url_none']}, params=None:{invalid_count['params_none']}, 缺失request:{invalid_count['missing_request']})")
+
+        # 合并有效用例和重新生成的用例
+        all_valid = valid_cases + regenerated_cases
+        return all_valid
+
+    def _regenerate_single_case(
+        self,
+        case_id: str,
+        title: str,
+        category: str,
+        full_url: str,
+        params_info: Dict[str, Dict],
+        param_names: List[str],
+        idx: int,
+        invalid_count: Dict[str, int]
+    ) -> Optional[Dict[str, Any]]:
+        """重新生成单个测试用例
+
+        Args:
+            case_id: 原用例ID
+            title: 原用例标题
+            category: 用例类别
+            full_url: 完整的API URL
+            params_info: 参数信息字典
+            param_names: 参数名列表
+            idx: 用例索引
+            invalid_count: 无效用例计数字典
+
+        Returns:
+            重新生成的用例，或None（如果无法生成）
+        """
+        # 从标题中提取被测试的参数名
+        param_name = self._extract_param_from_title(title, param_names)
+
+        # 如果无法从标题提取，从ID提取
+        if not param_name and param_names:
+            param_name = param_names[idx % len(param_names)]
+
+        if not param_name or not param_names:
+            # 无法确定测试参数，生成通用异常用例
+            return {
+                "case_id": case_id,
+                "title": title if title else f"认证异常测试",
+                "category": category or "abnormal",
+                "request": {
+                    "method": "GET",
+                    "url": full_url,
+                    "headers": {"Content-Type": "application/json", "Authorization": "Bearer invalid_token"},
+                    "params": {}
+                },
+                "expected": {
+                    "status_code": 401,
+                    "response": {"message": "exists"}
+                }
+            }
+
+        param_info = params_info.get(param_name, {})
+        ptype = param_info.get('type', '')
+
+        # 根据category生成对应的异常值
+        if category == 'abnormal':
+            # 异常流测试：使用无效值
+            if ptype in ['integer', 'number']:
+                test_value = "abc"  # 类型错误
+            elif ptype == 'string':
+                test_value = "<script>alert('xss')</script>"  # XSS测试
+            else:
+                test_value = "invalid_value"
+
+            return {
+                "case_id": case_id,
+                "title": title if title else f"{param_name}异常值测试",
+                "category": "abnormal",
+                "request": {
+                    "method": "GET",
+                    "url": full_url,
+                    "headers": {"Content-Type": "application/json"},
+                    "params": {param_name: test_value}
+                },
+                "expected": {
+                    "status_code": 400,
+                    "response": {"message": "参数错误"}
+                }
+            }
+        else:
+            # 其他类别：生成有效用例
+            example_value = param_info.get('example')
+            if example_value is None:
+                example_value = param_info.get('default', 1 if ptype in ['integer', 'number'] else "test")
+
+            return {
+                "case_id": case_id,
+                "title": title if title else f"{param_name}有效值测试",
+                "category": category or "equivalence",
+                "request": {
+                    "method": "GET",
+                    "url": full_url,
+                    "headers": {"Content-Type": "application/json"},
+                    "params": {param_name: example_value}
+                },
+                "expected": {
+                    "status_code": 200,
+                    "response": {"data": "exists"}
+                }
+            }
+
+    def _extract_param_from_title(self, title: str, param_names: List[str]) -> str:
+        """从用例标题中提取参数名
+
+        Args:
+            title: 用例标题
+            param_names: 参数名列表
+
+        Returns:
+            提取的参数名，如果未找到则返回空字符串
+        """
+        if not title or not param_names:
+            return ""
+
+        # 尝试从标题开头提取（如 "nurseNameXSS注入测试" -> "nurseName"）
+        for param_name in param_names:
+            if title.startswith(param_name):
+                return param_name
+
+        # 尝试匹配 "XXX异常" 模式
+        for param_name in param_names:
+            if param_name in title:
+                return param_name
+
+        return ""
 
     def _extract_path_params(self, endpoint_path: str) -> Dict[str, str]:
         """从路径中提取参数名和示例值

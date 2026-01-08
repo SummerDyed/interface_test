@@ -14,6 +14,7 @@
 """
 
 import json
+import pickle
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,29 @@ import os
 
 from src.llm_client import LLMClient
 from src.nodes.http_executor import HTTPExecutor
+
+# 断言持久化缓存文件路径
+ASSERTION_CACHE_FILE = Path("cache/assertion_cache.pkl")
+
+
+def _load_assertion_cache() -> Dict[str, Dict[str, Any]]:
+    """加载持久化断言缓存"""
+    if ASSERTION_CACHE_FILE.exists():
+        try:
+            with open(ASSERTION_CACHE_FILE, 'rb') as f:
+                return pickle.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def _save_assertion_cache(cache: Dict[str, Dict[str, Any]]) -> None:
+    """保存断言缓存到文件"""
+    cache_dir = ASSERTION_CACHE_FILE.parent
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    with open(ASSERTION_CACHE_FILE, 'wb') as f:
+        pickle.dump(cache, f)
+
 
 # 调试日志函数
 def debug_log(message: str):
@@ -68,9 +92,9 @@ class TestCaseGenerator:
         # 确保目录存在
         self.cases_dir.mkdir(parents=True, exist_ok=True)
         self.results_dir.mkdir(parents=True, exist_ok=True)
-        # 断言结果缓存 - 避免重复LLM调用
-        # key: f"{status_code}_{business_code}_{category}_{title_key}"
-        self._assertion_cache: Dict[str, Dict[str, Any]] = {}
+        # 断言结果缓存 - 避免重复LLM调用（内存+持久化双层缓存）
+        self._assertion_cache: Dict[str, Dict[str, Any]] = _load_assertion_cache()
+        print(f"  加载断言缓存: {len(self._assertion_cache)} 条记录")
 
     def process_entry(
         self,
@@ -106,11 +130,50 @@ class TestCaseGenerator:
 
         # ===== 步骤1: LLM生成测试用例（开启会话）=====
         # 每个用例独立会话，生成和断言在同一会话中复用上下文
-        system_prompt = "你是一个专业的API测试用例生成器。根据测试要求生成精确的测试用例JSON。只返回JSON数组，不要任何其他文字。JSON必须严格合法。必须包含所有必填字段，不要只包含被测试的单个字段。"
+        system_prompt = """你是一个专业的API测试用例生成器。根据测试要求设计和业务场景设计完整的测试用例JSON。
+
+【设计原则】
+1. 根据API文档中的参数定义和约束条件设计有效等价类测试，覆盖正常业务场景
+2. 根据参数类型、约束条件设计无效等价类测试：类型错误、空值、超长值、特殊字符、格式错误等
+3. 根据参数类型设计边界值测试：使用【类型不一致】的值来测试服务器的类型校验
+4. 设计安全测试：SQL注入、XSS攻击、命令注入等恶意输入
+
+【边界值测试要求 - 核心原则：类型不一致】
+边界值测试的目的是验证服务器对【类型错误】的校验能力，使用与参数声明类型不一致的值：
+
+- integer类型参数：使用浮点数、字符串、超大/小数等非整数类型值测试服务器类型校验
+- string类型参数：使用超出长度限制的值测试服务器长度校验
+- number类型参数：使用非数值类型值测试服务器类型校验
+- boolean类型参数：使用非布尔类型值测试服务器类型校验
+
+【重要】边界值必须是与参数声明类型不一致的值：
+- age=29（整数）→ 有效值 → VEL
+- gender=0（整数）→ 有效值 → VEL
+- 边界值测试应使用类型错误值，如age=29.5（浮点）、age="30"（字符串）、name=超长字符串等
+
+【预期结果设计要求】
+- 有效输入：期望code=0/200，且data中应包含符合业务逻辑的返回内容
+- 无效输入：期望code≠0/200，且message应包含有意义的错误描述
+- 边界值（类型不一致测试）：期望服务器拒绝（code≠0/200）或使用默认值处理
+- 安全攻击：期望code≠0/200或返回安全的默认结果
+
+【覆盖率要求】
+- 有效等价类：至少覆盖正常业务场景
+- 无效等价类：覆盖类型、空值、超长、特殊字符等异常
+- 边界值：使用类型不一致的值测试服务器类型校验
+- 安全测试：覆盖常见注入攻击
+
+只返回JSON数组，不要任何其他文字。JSON必须严格合法。"""
 
         test_case = self._generate_case(prompt, case_id, system_prompt)
         if not test_case:
             print(f"    错误: 生成测试用例失败")
+            return None
+
+        # 验证生成的用例是否有有效的case_id，无效则跳过
+        generated_case_id = test_case.get('case_id', '')
+        if not generated_case_id or generated_case_id == 'N/A' or generated_case_id != case_id:
+            print(f"    跳过: 用例ID无效或与预期不符 (预期:{case_id}, 实际:{generated_case_id})")
             return None
 
         print(f"    生成成功: {test_case.get('title', title)}")
@@ -143,9 +206,12 @@ class TestCaseGenerator:
         interface_context: Dict[str, Any],
         file_path: str = ''
     ) -> List[Optional[Dict[str, Any]]]:
-        """并行处理多个用例要求（保持顺序）
+        """三阶段异步并行处理多个用例要求
 
-        使用线程池并行执行LLM调用和HTTP请求，最后按顺序返回结果。
+        执行流程（三阶段完全并行）：
+        1. 阶段1（生成）：并发调用LLM生成所有测试用例
+        2. 阶段2（执行）：并发执行所有HTTP请求
+        3. 阶段3（断言）：并发调用LLM进行断言
 
         Args:
             entries: 用例要求条目列表
@@ -157,23 +223,154 @@ class TestCaseGenerator:
             测试结果列表（按输入顺序）
         """
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        import threading
 
-        results = [None] * len(entries)
+        n = len(entries)
+        print(f"\n三阶段异步并行执行 {n} 个用例...")
 
-        def process_single_entry(args):
-            """处理单个条目（在线程中执行）"""
-            idx, entry = args
+        # 预定义system_prompt（所有用例复用同一个）
+        system_prompt = """你是一个专业的API测试用例生成器。根据测试要求设计和业务场景设计完整的测试用例JSON。
+
+【设计原则】
+1. 根据API文档中的参数定义和约束条件设计有效等价类测试，覆盖正常业务场景
+2. 根据参数类型、约束条件设计无效等价类测试：类型错误、空值、超长值、特殊字符、格式错误等
+3. 根据参数类型设计边界值测试：使用【类型不一致】的值来测试服务器的类型校验
+4. 设计安全测试：SQL注入、XSS攻击、命令注入等恶意输入
+
+【边界值测试要求 - 核心原则：类型不一致】
+边界值测试的目的是验证服务器对【类型错误】的校验能力，使用与参数声明类型不一致的值：
+
+- integer类型参数：使用浮点数、字符串、超大/小数等非整数类型值测试服务器类型校验
+- string类型参数：使用超出长度限制的值测试服务器长度校验
+- number类型参数：使用非数值类型值测试服务器类型校验
+- boolean类型参数：使用非布尔类型值测试服务器类型校验
+
+【重要】边界值必须是与参数声明类型不一致的值：
+- age=29（整数）→ 有效值 → VEL
+- gender=0（整数）→ 有效值 → VEL
+- 边界值测试应使用类型错误值，如age=29.5（浮点）、age="30"（字符串）、name=超长字符串等
+
+【预期结果设计要求】
+- 有效输入：期望code=0/200，且data中应包含符合业务逻辑的返回内容
+- 无效输入：期望code≠0/200，且message应包含有意义的错误描述
+- 边界值（类型不一致测试）：期望服务器拒绝（code≠0/200）或使用默认值处理
+- 安全攻击：期望code≠0/200或返回安全的默认结果
+
+【覆盖率要求】
+- 有效等价类：至少覆盖正常业务场景
+- 无效等价类：覆盖类型、空值、超长、特殊字符等异常
+- 边界值：使用类型不一致的值测试服务器类型校验
+- 安全测试：覆盖常见注入攻击
+
+只返回JSON数组，不要任何其他文字。JSON必须严格合法。"""
+
+        # ==================== 阶段1：并发生成测试用例 ====================
+        print(f"  [阶段1/3] 并发生成 {n} 个测试用例...")
+        test_cases = [None] * n
+
+        def generate_single(idx: int, entry: Dict[str, Any]):
+            """生成单个测试用例"""
             try:
-                result = self.process_entry(entry, interface_summary, interface_context, file_path)
-                return idx, result
+                case_id = entry.get('case_id', f'UNKNOWN_{idx}')
+                prompt = entry.get('prompt', '')
+                test_case = self._generate_case(prompt, case_id, system_prompt)
+                return idx, test_case
             except Exception as e:
-                print(f"    处理异常: {e}")
-                failed_result = {
-                    'case_id': entry.get('case_id', f'FAILED_{idx}'),
-                    'title': entry.get('title', '未知'),
-                    'category': entry.get('category', ''),
-                    'description': entry.get('description', ''),
+                print(f"    生成异常: {e}")
+                return idx, None
+
+        max_workers = min(4, n)
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [executor.submit(generate_single, i, entries[i]) for i in range(n)]
+            for future in as_completed(futures):
+                idx, test_case = future.result()
+                test_cases[idx] = test_case
+                if test_case:
+                    print(f"    [{idx+1}/{n}] {entries[idx].get('case_id')}: 生成成功")
+                else:
+                    print(f"    [{idx+1}/{n}] {entries[idx].get('case_id')}: 生成失败")
+
+        # 保存测试用例到文件
+        print(f"  保存测试用例到 test_cases/ 目录...")
+        for i in range(n):
+            if test_cases[i]:
+                case_id = entries[i].get('case_id', f'_{i}')
+                self._save_test_case(test_cases[i], interface_summary, case_id)
+                print(f"    [{i+1}/{n}] 已保存: cases_{interface_summary}_{case_id}.json")
+
+        # ==================== 阶段2：并发执行HTTP请求 ====================
+        print(f"  [阶段2/3] 并发执行 {n} 个HTTP请求...")
+        http_results = [None] * n
+
+        def execute_single(idx: int, test_case: Dict):
+            """执行单个HTTP请求"""
+            try:
+                if not test_case:
+                    return idx, None
+                http_result = self._execute_request(test_case, file_path)
+                return idx, http_result
+            except Exception as e:
+                print(f"    执行异常: {e}")
+                return idx, None
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [executor.submit(execute_single, i, test_cases[i]) for i in range(n)]
+            for future in as_completed(futures):
+                idx, http_result = future.result()
+                http_results[idx] = http_result
+                if http_result:
+                    status = http_result.get('status_code')
+                    elapsed = http_result.get('elapsed_ms', 0)
+                    print(f"    [{idx+1}/{n}] {entries[idx].get('case_id')}: HTTP {status} ({elapsed}ms)")
+                else:
+                    print(f"    [{idx+1}/{n}] {entries[idx].get('case_id')}: 执行失败")
+
+        # ==================== 阶段3：并发断言 ====================
+        print(f"  [阶段3/3] 并发断言 {n} 个结果...")
+        assertions = [None] * n
+
+        def assert_single(idx: int, entry: Dict, test_case: Dict, http_result: Dict):
+            """执行单个断言"""
+            try:
+                if not test_case or not http_result:
+                    return idx, None
+                case_id = entry.get('case_id', '')
+                context = entry.get('context', {})
+                assertion = self._assert(test_case, http_result, context, case_id, system_prompt)
+                return idx, assertion
+            except Exception as e:
+                print(f"    断言异常: {e}")
+                return idx, None
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                executor.submit(assert_single, i, entries[i], test_cases[i], http_results[i])
+                for i in range(n)
+            ]
+            for future in as_completed(futures):
+                idx, assertion = future.result()
+                assertions[idx] = assertion
+                if assertion:
+                    status = "PASS" if assertion.get('passed', False) else "FAIL"
+                    print(f"    [{idx+1}/{n}] {entries[idx].get('case_id')}: {status}")
+                else:
+                    print(f"    [{idx+1}/{n}] {entries[idx].get('case_id')}: 断言失败")
+
+        # ==================== 构建最终结果 ====================
+        print(f"  构建最终结果...")
+        results = [None] * n
+
+        for i in range(n):
+            test_case = test_cases[i]
+            http_result = http_results[i]
+            assertion = assertions[i]
+
+            if not test_case:
+                # 生成失败
+                results[i] = {
+                    'case_id': entries[i].get('case_id', f'FAILED_{i}'),
+                    'title': entries[i].get('title', '未知'),
+                    'category': entries[i].get('category', ''),
+                    'description': entries[i].get('description', ''),
                     'request': {},
                     'http_result': {
                         'status_code': None,
@@ -183,31 +380,45 @@ class TestCaseGenerator:
                     },
                     'assertion': {
                         'passed': False,
-                        'reason': f'处理异常: {str(e)}',
-                        'actual_result': '执行时发生异常'
+                        'reason': '测试用例生成失败',
+                        'actual_result': '未能生成测试用例'
                     },
                     'executed_at': datetime.now(timezone.utc).isoformat() + 'Z'
                 }
-                return idx, failed_result
+            else:
+                # 构建结果
+                request = http_result.get('request') if http_result else test_case.get('request', {})
+                results[i] = {
+                    'case_id': test_case.get('case_id', entries[i].get('case_id', '')),
+                    'title': test_case.get('title', entries[i].get('title', '')),
+                    'category': test_case.get('category', ''),
+                    'description': entries[i].get('description', ''),
+                    'request': request,
+                    'http_result': {
+                        'status_code': http_result.get('status_code') if http_result else None,
+                        'response': http_result.get('response') if http_result else None,
+                        'elapsed_ms': http_result.get('elapsed_ms', 0) if http_result else 0,
+                        'success': http_result.get('success', False) if http_result else False
+                    },
+                    'assertion': assertion or {
+                        'passed': False,
+                        'reason': '断言失败',
+                        'actual_result': '未能完成断言'
+                    },
+                    'executed_at': datetime.now(timezone.utc).isoformat() + 'Z'
+                }
 
-        # 使用线程池并行执行
-        # 限制并发数避免API限流
-        max_workers = min(4, len(entries))
+            # 保存到文件
+            try:
+                self._save_result(results[i], interface_summary, entries[i].get('case_id', f'_{i}'))
+            except Exception as e:
+                print(f"    保存结果异常: {e}")
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            # 提交所有任务
-            futures = {
-                executor.submit(process_single_entry, (i, entry)): i
-                for i, entry in enumerate(entries)
-            }
-
-            # 按完成顺序收集结果，但存放到正确位置保持顺序
-            for future in as_completed(futures):
-                idx, result = future.result()
-                results[idx] = result
-                case_id = entries[idx].get('case_id', f'_{idx}')
-                status = "PASS" if result and result.get('assertion', {}).get('passed', False) else "FAIL"
-                print(f"  [{idx+1}/{len(entries)}] {case_id}: {status}")
+        # ==================== 统计结果 ====================
+        passed = sum(1 for r in results if r and r.get('assertion', {}).get('passed', False))
+        failed = n - passed
+        pass_rate = (passed / n * 100) if n > 0 else 0
+        print(f"\n  执行完成: {n} 用例, {passed} 通过, {failed} 失败, 通过率 {pass_rate:.1f}%")
 
         return results
 
@@ -217,7 +428,13 @@ class TestCaseGenerator:
         case_id: str,
         system_prompt: str
     ) -> Optional[Dict[str, Any]]:
-        """调用LLM生成测试用例
+        """调用LLM生成测试用例（支持失败重试和降级方案）
+
+        策略：
+        1. 首先尝试LLM生成测试用例
+        2. 如果LLM返回空/解析失败，从prompt中提取作为降级方案
+        3. 如果降级方案也失败，重新开启新对话重试
+        4. 最终失败才返回None
 
         Args:
             prompt: 用例要求提示词
@@ -227,48 +444,245 @@ class TestCaseGenerator:
         Returns:
             测试用例字典，失败返回None
         """
-        try:
-            # 构建生成消息
-            generate_messages = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": prompt}
-            ]
-            response = self.llm_client.chat(
-                messages=generate_messages,
-                temperature=0.1,
-                max_tokens=2048,
-                phase=f"生成测试用例-{case_id}"
-            )
-            json_content = self.llm_client._extract_json(response)
+        max_retries = 2  # LLM重试次数
+        fallback_tried = False  # 标记是否尝试过降级方案
 
-            # 解析JSON
-            cases = json.loads(json_content)
-            if not isinstance(cases, list):
-                cases = [cases] if isinstance(cases, dict) else []
-
-            if cases:
-                test_case = cases[0]
-                # 补全缺失的必填字段
-                test_case = self._complete_required_fields(test_case, prompt)
-                return test_case
-
-            return None
-
-        except json.JSONDecodeError as e:
-            print(f"    JSON解析错误: {e}")
+        for attempt in range(max_retries + 1):
             try:
-                fixed_content = self._fix_unquoted_keys(json_content)
-                cases = json.loads(fixed_content)
-                if isinstance(cases, list) and cases:
+                # 构建生成消息
+                generate_messages = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": prompt}
+                ]
+                response = self.llm_client.chat(
+                    messages=generate_messages,
+                    temperature=0.1,
+                    max_tokens=2048,
+                    phase=f"生成测试用例-{case_id}"
+                )
+                json_content = self.llm_client._extract_json(response)
+
+                # 解析JSON
+                cases = json.loads(json_content)
+                if not isinstance(cases, list):
+                    cases = [cases] if isinstance(cases, dict) else []
+
+                if cases:
                     test_case = cases[0]
+                    # 补全缺失的必填字段
                     test_case = self._complete_required_fields(test_case, prompt)
+                    if attempt > 0:
+                        print(f"    重试成功: {test_case.get('title', case_id)}")
                     return test_case
-            except:
-                pass
+
+                # LLM返回空结果，尝试降级方案
+                print(f"    LLM第{attempt + 1}次尝试返回空结果，尝试从prompt提取...")
+                fallback_case = self._extract_case_from_prompt(prompt, case_id)
+                if fallback_case:
+                    return fallback_case
+
+                # 降级方案也失败，如果还有重试机会则重新开启对话
+                if attempt < max_retries:
+                    print(f"    降级方案失败，重新开启对话进行第{attempt + 2}次尝试...")
+                    continue
+
+                # 所有尝试都失败
+                print(f"    错误: 生成测试用例失败，已尝试所有策略")
+                return None
+
+            except json.JSONDecodeError as e:
+                print(f"    JSON解析错误: {e}")
+
+                # 检查内容是否为空或太短
+                if not json_content or len(json_content.strip()) < 10:
+                    print(f"    LLM返回内容为空或过短，尝试从prompt提取...")
+                    fallback_case = self._extract_case_from_prompt(prompt, case_id)
+                    if fallback_case:
+                        return fallback_case
+
+                    # 降级方案也失败，如果还有重试机会则重新开启对话
+                    if attempt < max_retries:
+                        print(f"    降级方案失败，重新开启对话进行第{attempt + 2}次尝试...")
+                        continue
+
+                    return None
+
+                # 内容不为空但解析失败，尝试修复
+                if attempt < max_retries:
+                    print(f"    尝试修复JSON格式...")
+                    try:
+                        fixed_content = self._fix_unquoted_keys(json_content)
+                        cases = json.loads(fixed_content)
+                        if isinstance(cases, list) and cases:
+                            test_case = cases[0]
+                            test_case = self._complete_required_fields(test_case, prompt)
+                            print(f"    修复成功: {test_case.get('title', case_id)}")
+                            return test_case
+                    except:
+                        pass
+
+                    # 修复失败，尝试降级方案
+                    print(f"    修复失败，尝试从prompt提取...")
+                    fallback_case = self._extract_case_from_prompt(prompt, case_id)
+                    if fallback_case:
+                        return fallback_case
+
+                    # 降级方案也失败，如果还有重试机会则重新开启对话
+                    if attempt < max_retries:
+                        print(f"    降级方案失败，重新开启对话进行第{attempt + 2}次尝试...")
+                        continue
+
+                return None
+
+            except Exception as e:
+                print(f"    生成测试用例异常: {e}")
+
+                # 尝试降级方案
+                print(f"    异常处理中，尝试从prompt提取...")
+                fallback_case = self._extract_case_from_prompt(prompt, case_id)
+                if fallback_case:
+                    return fallback_case
+
+                if attempt < max_retries:
+                    print(f"    异常处理完成，重新开启对话进行第{attempt + 2}次尝试...")
+                    continue
+
+                return None
+
+    def _extract_case_from_prompt(self, prompt: str, case_id: str) -> Optional[Dict[str, Any]]:
+        """从prompt中提取测试用例（当LLM返回空内容时的降级方案）
+
+        prompt中包含了测试用例的完整JSON模板，直接提取返回
+
+        Args:
+            prompt: 包含测试用例模板的prompt
+            case_id: 用例ID
+
+        Returns:
+            提取的测试用例，失败返回None
+        """
+        import re
+        try:
+            # 方法1: 直接查找包含 case_id 的 {...} 块
+            # 支持多种引号格式：ASCII ", 中文 ", 以及转义的 \"
+            for quote_pattern in [
+                rf'\"case_id\"\s*[:：]\s*\"{case_id}\"',  # "case_id":"XXX"
+                rf'"{case_id}"',  # case_id直接匹配
+            ]:
+                match = re.search(quote_pattern, prompt)
+                if match:
+                    # 找到起始位置，向前找 {
+                    start = prompt.rfind('{', 0, match.start())
+                    if start == -1:
+                        continue
+                    # 向后找 }（匹配完整的JSON）
+                    brace_count = 0
+                    end = -1
+                    for i in range(start, len(prompt)):
+                        if prompt[i] == '{':
+                            brace_count += 1
+                        elif prompt[i] == '}':
+                            brace_count -= 1
+                            if brace_count == 0:
+                                end = i + 1
+                                break
+                    if end > start:
+                        json_str = prompt[start:end]
+                        try:
+                            test_case = json.loads(json_str)
+                            if test_case:
+                                test_case = self._complete_required_fields(test_case, prompt)
+                                print(f"    从prompt提取成功: {test_case.get('title', case_id)}")
+                                return test_case
+                        except json.JSONDecodeError:
+                            pass
+
+            # 方法2: 尝试从 "请生成1个测试用例JSON" 位置提取
+            patterns = [
+                r'请生成\d*个测试用例JSON[：:]\s*(\{[\s\S]*?\})',
+            ]
+            for pattern in patterns:
+                match = re.search(pattern, prompt)
+                if match:
+                    json_str = match.group(1)
+                    try:
+                        test_case = json.loads(json_str)
+                        if test_case:
+                            test_case = self._complete_required_fields(test_case, prompt)
+                            print(f"    从prompt提取成功: {test_case.get('title', case_id)}")
+                            return test_case
+                    except json.JSONDecodeError:
+                        pass
+
+            # 方法3: 查找最后一个 {...} 块作为兜底
+            # 适用于prompt末尾直接跟JSON的情况
+            json_pattern = r'\{[^{}]*"case_id"[^{}]*\}'
+            matches = re.findall(json_pattern, prompt)
+            if matches:
+                for match in reversed(matches):
+                    try:
+                        # 尝试补全JSON
+                        full_json = self._try_complete_json(match)
+                        if full_json:
+                            test_case = json.loads(full_json)
+                            if test_case and test_case.get('case_id') == case_id:
+                                test_case = self._complete_required_fields(test_case, prompt)
+                                print(f"    从prompt提取成功(兜底): {test_case.get('title', case_id)}")
+                                return test_case
+                    except:
+                        pass
+
+            print(f"    无法从prompt提取测试用例")
             return None
         except Exception as e:
-            print(f"    生成测试用例异常: {e}")
+            print(f"    从prompt提取测试用例失败: {e}")
             return None
+
+    @staticmethod
+    def _try_complete_json(json_str: str) -> str:
+        """尝试补全不完整的JSON字符串"""
+        # 确保JSON有闭合的括号
+        if json_str.strip().endswith('}') or json_str.strip().endswith(']'):
+            return json_str
+
+        # 尝试找到闭合的括号
+        brace_count = 0
+        bracket_count = 0
+        in_string = False
+        escape_next = False
+
+        for i, char in enumerate(json_str):
+            if escape_next:
+                escape_next = False
+                continue
+            if char == '\\':
+                escape_next = True
+                continue
+            if char == '"' and not escape_next:
+                in_string = not in_string
+                continue
+            if in_string:
+                continue
+
+            if char == '{':
+                brace_count += 1
+            elif char == '}':
+                brace_count -= 1
+            elif char == '[':
+                bracket_count += 1
+            elif char == ']':
+                bracket_count -= 1
+
+        # 补全缺失的闭合括号
+        result = json_str
+        while brace_count > 0:
+            result += '}'
+            brace_count -= 1
+        while bracket_count > 0:
+            result += ']'
+            bracket_count -= 1
+
+        return result
 
     def _complete_required_fields(self, test_case: Dict, prompt: str) -> Dict[str, Any]:
         """补全测试用例中缺失的必填字段
@@ -504,22 +918,34 @@ class TestCaseGenerator:
             except:
                 pass
 
-        # 生成缓存key: status_businessCode_category_titleKey
+        # 生成缓存key: 包含更多维度以提高命中率
         title = test_case.get('title', '')[:15].replace(' ', '_').replace('测试', '')
         title_key = ''.join(c for c in title if c.isalnum()) if title else 'unknown'
-        cache_key = f"{http_result.get('status_code')}_{business_code}_{test_case.get('category')}_{title_key}"
+        is_required = context.get('is_required', None)
+        is_boundary = context.get('is_boundary', False)
+        is_abnormal = context.get('is_abnormal', False)
+        attack_type = context.get('attack_type', '')
+
+        # 构建更精确的缓存key
+        cache_key = (
+            f"{http_result.get('status_code')}_{business_code}_"
+            f"{test_case.get('category')}_{title_key}_"
+            f"{str(is_required)}_{is_boundary}_{is_abnormal}_{attack_type}"
+        )
 
         # 检查缓存 - 命中则直接返回
         if cache_key in self._assertion_cache:
             cached = self._assertion_cache[cache_key].copy()
             cached['cached'] = True  # 标记为缓存命中
+            print(f"    断言缓存命中: {cache_key[:50]}...")
             return cached
 
         # 从context获取HTTP方法，用于构建判断规则
         method = context.get('method', '')
         category = test_case.get('category', '')
-        is_boundary = context.get('is_boundary', False)
-        is_abnormal = context.get('is_abnormal', False)
+        # 从context获取标记，如果context中没有则从category判断
+        is_boundary = context.get('is_boundary', False) or category == 'boundary'
+        is_abnormal = context.get('is_abnormal', False) or category == 'abnormal'
         is_required = context.get('is_required', None)  # 必填参数标记
         param_name = context.get('param_name', '')  # 被测试的参数名
         attack_type = context.get('attack_type', '')  # 攻击类型（用于异常测试）
@@ -569,22 +995,37 @@ class TestCaseGenerator:
             # 只传递断言需要的核心信息，不包含之前用例生成的对话历史
             # 专门的断言 system prompt
             assertion_system_prompt = """你是一个专业的API测试断言器。
-根据测试用例信息和服务器响应结果，判断测试是否通过。
+根据测试用例信息、服务器实际响应和业务场景综合判断测试结果。
 
-判断规则：
-1. 业务成功 = code(0或200)
-2. 业务错误 = code不是0或200
-3. 安全/边界测试时：
-   - 服务器拒绝恶意输入(code≠0/200) → PASS
-   - 服务器识别攻击后使用默认参数处理并返回(code=0/200) → PASS（防御策略：攻击转为默认值）
-   - 服务器直接接受恶意输入且使用原参数 → FAIL（安全漏洞）
-4. 根据测试类型(有效值/异常/边界/安全)综合判断
+【判断优先级】（从高到低）
+1. 响应数据(data)：核心判断依据——检查返回数据的结构、字段值、列表内容是否符合业务逻辑
+2. 业务消息(message)：辅助判断——错误消息是否明确、有意义
+3. 业务状态码(code)：参考依据——0/200=成功，其他=失败/错误，但需结合返回数据综合判断
+4. HTTP状态码：仅作连通性参考——200=网络正常，其他=网络问题
+
+【判断规则】
+- 有效输入：期望data符合业务逻辑（如列表非空、字段值正确等）
+- 无效输入：期望message包含有意义的错误描述，code≠0/200
+- 边界值测试：期望服务器拒绝无效值=**PASS**；使用默认值或接受都需根据业务逻辑判断
+- 安全攻击：期望被拒绝（code≠0/200）或返回安全的默认结果
+
+【重要】不要严格按照用例的预期结果判断。应该根据：
+1. 响应数据的业务含义和结构
+2. 业务消息的语义
+3. 测试场景的业务逻辑
+综合判断测试是否达到预期效果。允许服务器使用合理的默认值处理。
+
+【边界值测试判断标准】
+- 发送超出有效范围的参数值（如超长字符串、超出范围的数字）
+- 服务器返回错误（code≠0/200）→ **PASS**（正确拒绝了无效值）
+- 服务器返回成功（code=0/200）且使用默认值 → **PASS**（正确使用了默认值）
+- 服务器返回成功（code=0/200）且接受了无效值 → **FAIL**（不应接受无效值）
 
 请返回JSON格式：
 {
-    "passed": true/false,  // 测试是否通过
-    "reason": "判断理由说明",
-    "actual_result": "实际结果描述"
+    "passed": true/false,
+    "reason": "结合业务场景和实际响应的判断理由",
+    "actual_result": "实际结果描述（包含关键业务信息）"
 }
 
 只返回JSON，不要任何其他文字。"""
@@ -618,9 +1059,27 @@ class TestCaseGenerator:
             if 'actual_result' not in result:
                 result['actual_result'] = str(http_result.get('response', ''))[:200]
 
-            # 缓存结果
+            # 缓存结果（内存+持久化双层缓存）
             self._assertion_cache[cache_key] = result.copy()
+            _save_assertion_cache(self._assertion_cache)  # 持久化保存
             result['cached'] = False
+
+            # 后处理：对于边界值测试，服务器拒绝无效值应判 PASS
+            if is_boundary and not result.get('passed', True):
+                response = http_result.get('response', {})
+                if isinstance(response, dict):
+                    business_code = response.get('code')
+                    # 处理HTTP 400格式响应（无code字段，有status字段）
+                    if business_code is None:
+                        http_status = response.get('status')
+                        if http_status and http_status != 200:
+                            business_code = http_status
+                    # 边界值测试：服务器拒绝无效值（code≠0/200）→ PASS
+                    if business_code and business_code not in [0, 200]:
+                        result['passed'] = True
+                        result['reason'] = f'边界值测试通过：服务器拒绝无效值(业务码={business_code})(后处理修正)'
+                        # 添加后处理标记
+                        result['post_processed'] = True
 
             # 后处理：对于 ABN 测试，根据用户需求调整判断结果
             # 规则：如果返回 code=200 + 空列表，视为服务器正确处理了攻击，应判 PASS
@@ -628,6 +1087,11 @@ class TestCaseGenerator:
                 response = http_result.get('response', {})
                 if isinstance(response, dict):
                     business_code = response.get('code')
+                    # 处理HTTP 400格式响应
+                    if business_code is None:
+                        http_status = response.get('status')
+                        if http_status:
+                            business_code = http_status
                     business_data = response.get('data')
                     if business_code in [0, 200] and isinstance(business_data, dict):
                         data_list = business_data.get('list', [])
@@ -635,6 +1099,7 @@ class TestCaseGenerator:
                         if (isinstance(data_list, list) and len(data_list) == 0) or data_total == 0:
                             result['passed'] = True
                             result['reason'] = f'安全测试通过：服务器返回默认结果(空列表)，攻击输入被安全处理(后处理修正)'
+                            result['post_processed'] = True
 
             return result
 
@@ -646,7 +1111,8 @@ class TestCaseGenerator:
                 request_params=request_params,
                 is_boundary=is_boundary,
                 is_abnormal=is_abnormal,
-                is_required=is_required
+                is_required=is_required,
+                category=category
             )
 
     def _fix_url_service(self, url: str, doc_path: str) -> str:
@@ -777,6 +1243,14 @@ class TestCaseGenerator:
             business_message = actual_response.get('message', '')
             business_data = actual_response.get('data')
             response_structure = list(actual_response.keys()) if actual_response else []
+
+            # 如果没有业务码但有HTTP状态码，说明是HTTP层错误（如400 Bad Request）
+            # HTTP 400 对于参数类型错误/请求格式错误是合理的拒绝
+            if business_code is None and actual_response.get('status'):
+                business_code = actual_response.get('status')
+                # 从 HTTP 400 响应中提取错误信息作为 message
+                if not business_message:
+                    business_message = actual_response.get('error', 'HTTP请求错误')
         elif isinstance(actual_response, str):
             try:
                 parsed = json.loads(actual_response)
@@ -785,6 +1259,12 @@ class TestCaseGenerator:
                     business_message = parsed.get('message', '')
                     business_data = parsed.get('data')
                     response_structure = list(parsed.keys()) if parsed else []
+
+                    # HTTP 层错误处理
+                    if business_code is None and parsed.get('status'):
+                        business_code = parsed.get('status')
+                        if not business_message:
+                            business_message = parsed.get('error', 'HTTP请求错误')
             except:
                 pass
 
@@ -842,6 +1322,16 @@ class TestCaseGenerator:
         code_semantic = ""
         if business_code in [0, 200]:
             code_semantic = "✓ 业务成功：code=0或200表示请求被成功处理"
+        elif business_code == 400:
+            code_semantic = "✗ HTTP 400 Bad Request：请求格式错误或参数类型不匹配（服务器正确拒绝无效输入）"
+        elif business_code == 401:
+            code_semantic = "✗ 未授权：需要登录或Token无效"
+        elif business_code == 403:
+            code_semantic = "✗ 权限不足：无权限执行此操作"
+        elif business_code == 404:
+            code_semantic = "✗ 资源不存在：指定的数据不存在"
+        elif business_code == 500:
+            code_semantic = "✗ 服务器错误：内部处理异常"
         elif business_code == 40001:
             code_semantic = "✗ 参数错误：请求参数不合法"
         elif business_code == 40101:
@@ -970,7 +1460,8 @@ HTTP状态码: {actual_status}（该API通常返回200，关注业务码）
         request_params: Dict = None,
         is_boundary: bool = False,
         is_abnormal: bool = False,
-        is_required: bool = None
+        is_required: bool = None,
+        category: str = ''
     ) -> Dict[str, Any]:
         """简单断言（LLM失败时的回退）- 以业务码为准，HTTP码为辅
 
@@ -982,6 +1473,9 @@ HTTP状态码: {actual_status}（该API通常返回200，关注业务码）
         - 正常测试：业务码=0/200 → PASS
         - 正常测试：业务码≠0/200 → FAIL（服务器拒绝有效输入）
         """
+        # 从category补充判断标记
+        is_boundary = is_boundary or category == 'boundary'
+        is_abnormal = is_abnormal or category == 'abnormal'
         success = http_result.get('success', False)
         error = http_result.get('error', '')
         response = http_result.get('response', {})
@@ -995,6 +1489,13 @@ HTTP状态码: {actual_status}（该API通常返回200，关注业务码）
             business_code = response.get('code')
             business_message = response.get('message', '')
             business_data = response.get('data')
+            # 处理HTTP 400/500等错误响应格式（无code字段，有status字段）
+            if business_code is None:
+                http_status = response.get('status')
+                if http_status and http_status != 200:
+                    # HTTP状态码非200时，将HTTP状态码作为业务码处理
+                    business_code = http_status
+                    business_message = response.get('error', response.get('message', f'HTTP {http_status}'))
         elif isinstance(response, str):
             try:
                 parsed = json.loads(response)
@@ -1002,6 +1503,12 @@ HTTP状态码: {actual_status}（该API通常返回200，关注业务码）
                     business_code = parsed.get('code')
                     business_message = parsed.get('message', '')
                     business_data = parsed.get('data')
+                    # 处理HTTP错误响应格式
+                    if business_code is None:
+                        http_status = parsed.get('status')
+                        if http_status and http_status != 200:
+                            business_code = http_status
+                            business_message = parsed.get('error', f'HTTP {http_status}')
             except:
                 pass
 

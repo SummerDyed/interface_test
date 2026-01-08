@@ -936,9 +936,26 @@ class DataCleaner:
 
                     # 4. 边界值 - 数字类型参数
                     if param_type in ['integer', 'number']:
-                        # 边界值命名: BND_PAGE_0 (参数名_值)
-                        boundary_val = 0
-                        case_id_bnd = f'BND_{param_name.upper()[:6]}_{boundary_val}'
+                        # 获取示例值用于计算边界值
+                        example_num = p.get('example', 0)
+                        if isinstance(example_num, str):
+                            try:
+                                example_num = float(example_num)
+                            except (ValueError, TypeError):
+                                example_num = 0
+                        elif not isinstance(example_num, (int, float)):
+                            example_num = 0
+
+                        # 4.1 负数边界值（如果 example > 0，测试 example-1；如果 example <= 0，测试 -1）
+                        if example_num > 0:
+                            negative_val = example_num - 1
+                        else:
+                            negative_val = -1
+
+                        # 如果负数边界值小于0（业务允许的最小值），则测试
+                        # age 参数 minimum 是 0，所以负数应该是无效的
+                        boundary_val = negative_val
+                        case_id_bnd = f'BND_{param_name.upper()[:6]}_NEG'
 
                         if is_body_param:
                             test_body = body_example.copy()
@@ -946,14 +963,13 @@ class DataCleaner:
                             request_body_str = json_module.dumps(test_body, ensure_ascii=False)
                             request_part = f'"body":{request_body_str}'
                         else:
-                            # GET/DELETE: 使用 query params，包含所有参数
                             params_json = _build_params_with_default(param_name, boundary_val)
                             request_part = f'"params":{params_json}'
 
                         entries.append({
                             'case_id': case_id_bnd,
-                            'title': f'{param_name}边界值{boundary_val}测试',
-                            'description': f'{summary}接口，{param_name}={boundary_val}边界值测试',
+                            'title': f'{param_name}负数边界值测试',
+                            'description': f'{summary}接口，{param_name}={boundary_val}负数边界值测试',
                             'prompt': f'''接口信息：
 - 路径: {method} {path}
 - 名称: {summary}
@@ -962,11 +978,11 @@ class DataCleaner:
 
 测试要求：
 - 测试参数: {param_name} ({param_type}, 必填)
-- 边界值: {boundary_val}
+- 负数边界值: {boundary_val}
 - 描述: {p['desc'] or "无"}
 
 请生成1个测试用例JSON：
-{{"case_id":"{case_id_bnd}","title":"{param_name}={boundary_val}","category":"boundary","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":200,"expect_data_exists":true}}}}]''',
+{{"case_id":"{case_id_bnd}","title":"{param_name}={boundary_val}","category":"boundary","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"参数"}}}}]''',
                             'context': {
                                 'method': method,
                                 'path': path,
@@ -976,7 +992,257 @@ class DataCleaner:
                             }
                         })
 
-                # 5. 可选参数 - 使用有效值
+                        # 4.2 浮点边界值测试（测试 0.01 或更小的值）
+                        # 对于整数类型，测试 0.01 来验证是否接受浮点数
+                        float_val = 0.01
+                        case_id_bnd = f'BND_{param_name.upper()[:6]}_FLT'
+
+                        if is_body_param:
+                            test_body = body_example.copy()
+                            test_body[param_name] = float_val
+                            request_body_str = json_module.dumps(test_body, ensure_ascii=False)
+                            request_part = f'"body":{request_body_str}'
+                        else:
+                            params_json = _build_params_with_default(param_name, float_val)
+                            request_part = f'"params":{params_json}'
+
+                        entries.append({
+                            'case_id': case_id_bnd,
+                            'title': f'{param_name}浮点边界值测试',
+                            'description': f'{summary}接口，{param_name}={float_val}浮点边界值测试',
+                            'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试参数: {param_name} ({param_type}, 必填)
+- 浮点边界值: {float_val}
+- 描述: {p['desc'] or "无"}
+
+请生成1个测试用例JSON：
+{{"case_id":"{case_id_bnd}","title":"{param_name}={float_val}","category":"boundary","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"参数"}}}}]''',
+                            'context': {
+                                'method': method,
+                                'path': path,
+                                'summary': summary,
+                                'description': description,
+                                'response_fields': self._get_response_fields(response_schema)
+                            }
+                        })
+
+                        # 4.3 超大数边界值测试（测试 example*10 或 999999999）
+                        if example_num > 0:
+                            large_val = example_num * 10
+                        else:
+                            large_val = 999999999
+
+                        # 检查是否超过 maximum 限制（如果有）
+                        param_max = param.get('maximum', None)
+                        if param_max is not None and large_val > param_max:
+                            large_val = param_max + 1
+
+                        case_id_bnd = f'BND_{param_name.upper()[:6]}_LAR'
+
+                        if is_body_param:
+                            test_body = body_example.copy()
+                            test_body[param_name] = large_val
+                            request_body_str = json_module.dumps(test_body, ensure_ascii=False)
+                            request_part = f'"body":{request_body_str}'
+                        else:
+                            params_json = _build_params_with_default(param_name, large_val)
+                            request_part = f'"params":{params_json}'
+
+                        entries.append({
+                            'case_id': case_id_bnd,
+                            'title': f'{param_name}超大数边界值测试',
+                            'description': f'{summary}接口，{param_name}={large_val}超大数边界值测试',
+                            'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试参数: {param_name} ({param_type}, 必填)
+- 超大数边界值: {large_val}
+- 描述: {p['desc'] or "无"}
+
+请生成1个测试用例JSON：
+{{"case_id":"{case_id_bnd}","title":"{param_name}={large_val}","category":"boundary","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"参数"}}}}]''',
+                            'context': {
+                                'method': method,
+                                'path': path,
+                                'summary': summary,
+                                'description': description,
+                                'response_fields': self._get_response_fields(response_schema)
+                            }
+                        })
+
+                    # 5. 边界值 - 字符串类型参数（超长字符串）
+                    if param_type == 'string':
+                        # 超长字符串边界值（基于示例值动态计算）
+                        example_val = p.get('example', '')
+                        example_len = len(str(example_val)) if example_val else 0
+                        # 目标长度：示例值的10倍，最小100字符
+                        long_str_len = max(example_len * 10, 100)
+                        long_str = 'a' * long_str_len
+                        case_id_bnd = f'BND_{param_name.upper()[:6]}_LNG'
+
+                        # 简化body，只包含必填参数，其他用示例值
+                        simple_body = {}
+                        for req_p in params_desc:
+                            if req_p.get('required', False) or req_p['name'] == param_name:
+                                if req_p['name'] == param_name:
+                                    simple_body[param_name] = long_str
+                                else:
+                                    simple_body[req_p['name']] = req_p.get('example', '')
+
+                        request_body_str = json_module.dumps(simple_body, ensure_ascii=False)
+
+                        entries.append({
+                            'case_id': case_id_bnd,
+                            'title': f'{param_name}超长字符串边界值测试',
+                            'description': f'{summary}接口，{param_name}超长字符串边界值测试',
+                            'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试参数: {param_name} (string, 必填)
+- 超长字符串: 使用无意义字符串 "a" 重复{long_str_len}次作为参数值（不要有任何格式要求，纯粹{long_str_len}个a）
+- 描述: {p['desc'] or "无"}
+
+请严格按照以下JSON格式生成测试用例，body中{param_name}的值必须是完整的{long_str_len}个a：
+{{"case_id":"{case_id_bnd}","title":"{param_name}={long_str_len}字符","category":"boundary","request":{{"method":"{method}","url":"{full_url}","body":{request_body_str},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"参数"}}}}]''',
+                            'context': {
+                                'method': method,
+                                'path': path,
+                                'summary': summary,
+                                'description': description,
+                                'response_fields': self._get_response_fields(response_schema)
+                            }
+                        })
+
+                    # 6. 参数错位/混乱测试 - 单个参数类型混乱（保留原有逻辑）
+                    if param_type in ['integer', 'number']:
+                        # ... 原有逻辑保持不变 ...
+                        string_param = None
+                        for other_p in params_desc:
+                            if other_p['type'] == 'string' and other_p.get('example'):
+                                string_param = other_p
+                                break
+
+                        if string_param:
+                            string_param_name = string_param['name']
+                            string_example = string_param['example']
+
+                            mixed_val = string_example
+                            case_id_mix = f'MIX_{param_name.upper()[:6]}_{string_param_name.upper()[:4]}'
+
+                            if is_body_param:
+                                test_body = body_example.copy()
+                                test_body[param_name] = mixed_val
+                                request_body_str = json_module.dumps(test_body, ensure_ascii=False)
+                                request_part = f'"body":{request_body_str}'
+                            else:
+                                params_json = _build_params_with_default(param_name, mixed_val)
+                                request_part = f'"params":{params_json}'
+
+                            entries.append({
+                                'case_id': case_id_mix,
+                                'title': f'{param_name}参数类型混乱测试',
+                                'description': f'{summary}接口，{param_name}({param_type})传入字符串类型值"{string_example}"测试',
+                                'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试参数: {param_name} ({param_type}, 必填)
+- 参数混乱: 将String类型参数 {string_param_name} 的example值 "{string_example}" 赋给 {param_name}
+- 描述: {p['desc'] or "无"}
+
+请生成1个测试用例JSON：
+{{"case_id":"{case_id_mix}","title":"{param_name}参数类型混乱","category":"abnormal","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"参数"}}}}]''',
+                                'context': {
+                                    'method': method,
+                                    'path': path,
+                                    'summary': summary,
+                                    'description': description,
+                                    'response_fields': self._get_response_fields(response_schema)
+                                }
+                            })
+
+                # 7. 全部参数混乱测试 - 单独生成一次
+                if p['required'] and param_type in ['integer', 'number']:
+                    # 在所有数值参数处理完后，生成一条全部混乱的用例
+                    if param_name == 'relationship':  # 确保只生成一次
+                        # 构建全部混乱的body
+                        all_mixed_body = body_example.copy() if body_example else {}
+
+                        # 将所有数值参数赋字符串值
+                        for mixed_p in params_desc:
+                            if mixed_p['type'] in ['integer', 'number']:
+                                # 找一个字符串参数的example值
+                                for str_p in params_desc:
+                                    if str_p['type'] == 'string' and str_p.get('example'):
+                                        all_mixed_body[mixed_p['name']] = str_p['example']
+                                        break
+
+                        # 将所有字符串参数赋数值
+                        for str_p in params_desc:
+                            if str_p['type'] == 'string' and str_p.get('required'):
+                                # 找一个数值参数的example值
+                                for num_p in params_desc:
+                                    if num_p['type'] in ['integer', 'number'] and num_p.get('example'):
+                                        try:
+                                            all_mixed_body[str_p['name']] = int(num_p['example'])
+                                        except (ValueError, TypeError):
+                                            all_mixed_body[str_p['name']] = 999
+                                        break
+
+                        # 构建请求
+                        if use_body:
+                            request_body_str = json_module.dumps(all_mixed_body, ensure_ascii=False)
+                            request_part = f'"body":{request_part}'
+                            full_request_body = request_body_str
+                        else:
+                            params_json = json_module.dumps(all_mixed_body, ensure_ascii=False)
+                            request_part = f'"params":{params_json}'
+                            full_request_body = request_part
+
+                        entries.append({
+                            'case_id': 'MIX_ALL_001',
+                            'title': '全部参数类型混乱测试',
+                            'description': f'{summary}接口，所有参数值类型互换混乱测试',
+                            'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试场景: 全部参数类型混乱
+- 操作: 将所有数值类型参数的example值换成字符串类型参数的example值，反之亦然
+- 例如: name=30, age="张三", gender="13800138000" 等
+
+请生成1个测试用例JSON：
+{{"case_id":"MIX_ALL_001","title":"全部参数类型混乱","category":"abnormal","request":{{"method":"{method}","url":"{full_url}",{f'"body":{json_module.dumps(all_mixed_body, ensure_ascii=False)}' if use_body else f'"params":{json_module.dumps(all_mixed_body, ensure_ascii=False)}'},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"参数"}}}}]''',
+                            'context': {
+                                'method': method,
+                                'path': path,
+                                'summary': summary,
+                                'description': description,
+                                'response_fields': self._get_response_fields(response_schema)
+                            }
+                        })
+
+                # 8. 可选参数 - 使用有效值
                 if not p['required']:
                     param_val = example_val
                     # 计算JSON中的参数值格式
@@ -1139,10 +1405,10 @@ class DataCleaner:
                         },
                         {
                             'type': '超长字符串',
-                            'value': 'a' * 5000,
+                            'value': 'a' * 1000,
                             'case_id_suffix': 'LONGS',
                             'title': f'{param_name}超长字符串测试',
-                            'desc': '测试5000字符超长字符串'
+                            'desc': '测试超长字符串边界'
                         },
                         {
                             'type': '特殊字符',
