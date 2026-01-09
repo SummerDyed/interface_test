@@ -339,47 +339,22 @@ params 必须包含 API 文档中的全部参数：
             # 检测数据库操作
             db_info = self._detect_db_operations(api_data)
 
-            # 构建数据库表信息
+            # 构建简化的数据库操作信息
             db_section = ""
-            if db_info['is_write_operation'] and db_info['table_schemas']:
+            if db_info['is_write_operation']:
+                operation_type = {
+                    'POST': 'INSERT新增',
+                    'PUT': 'UPDATE更新',
+                    'DELETE': 'DELETE删除'
+                }.get(db_info['http_method'], '数据操作')
                 db_section = f"""
 
-## 数据库操作信息（增-查-改-查-删-查）
+## 数据库操作类型
 
-**检测到写操作API**: {db_info['http_method']}
-**涉及表**: {', '.join(db_info['involved_tables'])}
-
-**表结构**:
-"""
-                for table_name, schema in db_info['table_schemas'].items():
-                    db_section += f"- 表 `{table_name}` (主键: {schema['primary_key']})\n"
-                    for field in schema['fields'][:5]:  # 只显示前5个字段
-                        db_section += f"  - {field['name']}: {field['type']}\n"
-                    if len(schema['fields']) > 5:
-                        db_section += f"  ... 共 {len(schema['fields'])} 个字段\n"
-
-                db_section += """
-
-### 增-查-改-查-删-查流程验证
-1. INSERT → SELECT：验证数据创建成功（检查返回的ID）
-2. UPDATE → SELECT：验证数据更新生效（查询确认更新后的值）
-3. DELETE → SELECT：验证数据删除成功（查询应返回空）
-
-**注意**：
-- 使用动态生成的测试数据（UUID、时间戳前缀）
-- 清理测试数据，避免污染数据库
-- 如果数据库验证失败，当前用例仍标记为通过（数据库连接问题）
-"""
-            elif db_info['is_write_operation']:
-                db_section = f"""
-
-## 数据库操作检测
-
-**HTTP方法**: {db_info['http_method']} (写操作)
+**API类型**: {operation_type}操作
 **涉及表**: {', '.join(db_info['involved_tables']) or '未知'}
-**数据库连接**: 不可用，将跳过数据库验证
 
-**提示**：当前数据库连接不可用，将生成标准的正常流测试用例。
+**说明**：正常流测试时，数据库验证将在断言阶段根据每个用例的database_check配置进行验证。
 """
 
             prompt_template = f"""{{user_prompt}}
@@ -918,7 +893,129 @@ params 必须包含 API 文档中的全部参数：
             case['request']['params'] = params
             case['description'] = case.get('description', '') + ' [已补充参数]'
 
+        # 为正常流用例添加数据库检查配置（仅对写操作API）
+        if category == 'normal':
+            case = self._add_database_check(case, api_data, params_info)
+
         return case
+
+    def _add_database_check(
+        self,
+        case: Dict[str, Any],
+        api_data: Dict[str, Any],
+        params_info: Dict[str, Dict]
+    ) -> Dict[str, Any]:
+        """为测试用例添加数据库检查配置
+
+        根据API的HTTP方法和端点路径，自动生成database_check配置。
+        仅对写操作API（POST/PUT/DELETE）添加数据库验证。
+
+        Args:
+            case: 测试用例
+            api_data: API 数据
+            params_info: 参数信息字典
+
+        Returns:
+            添加数据库检查配置后的测试用例
+        """
+        http_method = api_data.get('http_method', '').upper()
+        endpoint_path = api_data.get('endpoint_path', '')
+
+        # 只对写操作API添加数据库检查
+        if http_method not in ['POST', 'PUT', 'DELETE']:
+            return case
+
+        # 根据HTTP方法确定操作类型
+        operation_map = {
+            'POST': 'insert',
+            'PUT': 'update',
+            'DELETE': 'delete'
+        }
+        operation = operation_map.get(http_method, 'unknown')
+
+        # 根据端点路径推断表名
+        table_name = self._infer_table_name(endpoint_path)
+
+        if not table_name:
+            return case
+
+        # 选择唯一标识字段（优先使用 phone, idCard, email 等唯一标识）
+        unique_fields = ['phone', 'idCard', 'email', 'username', 'id']
+        verify_field = None
+        for field in unique_fields:
+            if field in params_info:
+                verify_field = field
+                break
+
+        if not verify_field:
+            return case
+
+        # 获取该字段的示例值，用于构建 verify_value
+        field_info = params_info.get(verify_field, {})
+        example_value = field_info.get('example', '')
+
+        # 如果有示例值，使用动态值格式避免重复
+        if example_value:
+            if verify_field == 'phone':
+                verify_value = '138${random_int:10000000,99999999}'
+            elif verify_field == 'idCard':
+                verify_value = '${random_idcard}'
+            else:
+                verify_value = '${request.params.' + verify_field + '}'
+        else:
+            verify_value = '${request.params.' + verify_field + '}'
+
+        # 构建数据库检查配置
+        database_check = {
+            'enabled': True,
+            'operation': operation,
+            'table': table_name,
+            'verify_field': verify_field,
+            'verify_value': verify_value
+        }
+
+        case['database_check'] = database_check
+
+        # 如果是POST请求，修改phone为动态值避免重复
+        if http_method == 'POST' and verify_field == 'phone':
+            if 'params' in case.get('request', {}):
+                case['request']['params']['phone'] = '138${random_int:10000000,99999999}'
+
+        return case
+
+    def _infer_table_name(self, endpoint_path: str) -> Optional[str]:
+        """根据API端点路径推断数据库表名
+
+        Args:
+            endpoint_path: API端点路径，如 /api/v1/user/family-member/add
+
+        Returns:
+            推断的表名，如果没有匹配返回None
+        """
+        if not endpoint_path:
+            return None
+
+        # 常见的路径到表名的映射
+        path_mapping = {
+            'family-member': 'ums_family_member',
+            'family_member': 'ums_family_member',
+            'user': 'ums_user',
+            'admin': 'ums_admin',
+            'nurse': 'ums_nurse',
+            'order': 'oms_order',
+            'coupon': 'sms_coupon',
+            'address': 'ums_address',
+            'product': 'pms_product',
+            'auth': 'ums_auth',
+        }
+
+        endpoint_lower = endpoint_path.lower()
+
+        for path_key, table_name in path_mapping.items():
+            if path_key in endpoint_lower:
+                return table_name
+
+        return None
 
     def _generate_all_categories(
         self,

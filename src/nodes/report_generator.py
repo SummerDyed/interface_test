@@ -259,13 +259,36 @@ class ReportGenerator:
                     }
                 })
 
+            # 如果有数据库验证，添加 database step
+            db_validation = result.get('db_validation', {})
+            if db_validation:
+                db_step = {
+                    'step': 'database',
+                    'execution': {
+                        'operation': db_validation.get('operation', 'unknown'),
+                        'change_type': db_validation.get('change_type', 'unknown'),
+                        'before_state': db_validation.get('before_state'),
+                        'after_state': db_validation.get('after_state'),
+                        'success': db_validation.get('success', False)
+                    },
+                    'analysis': {
+                        'passed': db_validation.get('success', False),
+                        'operation': db_validation.get('operation', 'unknown'),
+                        'change_type': db_validation.get('change_type', 'unknown'),
+                        'before_state': str(db_validation.get('before_state', 'N/A'))[:200],
+                        'after_state': str(db_validation.get('after_state', 'N/A'))[:200]
+                    }
+                }
+                step_results.append(db_step)
+
             # 构建转换后的结果
             converted_result = {
                 'case_id': result.get('case_id', 'N/A'),
                 'title': result.get('title', 'N/A'),
                 'passed': assertion.get('passed', False),
                 'failure_reason': assertion.get('reason', '') if not assertion.get('passed', True) else '',
-                'step_results': step_results
+                'step_results': step_results,
+                'db_validation': db_validation  # 保留原始db_validation供后续使用
             }
             converted.append(converted_result)
 
@@ -355,31 +378,57 @@ class ReportGenerator:
             assertion = result.get('assertion', {})
             http_result = result.get('http_result', {})
 
+            # 构建 step_results
+            step_results = [
+                {
+                    'step': 'request',
+                    'execution': {
+                        'url': result.get('request', {}).get('url', ''),
+                        'method': result.get('request', {}).get('method', 'GET'),
+                        'headers': result.get('request', {}).get('headers', {}),
+                        'params': result.get('request', {}).get('params', {}),
+                        'body': result.get('request', {}).get('body', {}),
+                        'duration_ms': http_result.get('elapsed_ms', 0),
+                        'status_code': http_result.get('status_code'),
+                        'response_body': http_result.get('response')
+                    },
+                    'analysis': {
+                        'passed': assertion.get('passed', False),
+                        'reason': assertion.get('reason', ''),
+                        'actual_result': assertion.get('actual_result', '')
+                    }
+                }
+            ]
+
+            # 如果有数据库验证，添加 database step
+            db_validation = result.get('db_validation', {})
+            if db_validation:
+                db_step = {
+                    'step': 'database',
+                    'execution': {
+                        'operation': db_validation.get('operation', 'unknown'),
+                        'change_type': db_validation.get('change_type', 'unknown'),
+                        'before_state': db_validation.get('before_state'),
+                        'after_state': db_validation.get('after_state'),
+                        'success': db_validation.get('success', False)
+                    },
+                    'analysis': {
+                        'passed': db_validation.get('success', False),
+                        'operation': db_validation.get('operation', 'unknown'),
+                        'change_type': db_validation.get('change_type', 'unknown'),
+                        'before_state': str(db_validation.get('before_state', 'N/A'))[:200],
+                        'after_state': str(db_validation.get('after_state', 'N/A'))[:200]
+                    }
+                }
+                step_results.append(db_step)
+
             converted = {
                 'case_id': result.get('case_id', 'N/A'),
                 'title': result.get('title', 'N/A'),
                 'passed': assertion.get('passed', False),
                 'failure_reason': assertion.get('reason', ''),
-                'step_results': [
-                    {
-                        'step': 'request',
-                        'execution': {
-                            'url': result.get('request', {}).get('url', ''),
-                            'method': result.get('request', {}).get('method', 'GET'),
-                            'headers': result.get('request', {}).get('headers', {}),
-                            'params': result.get('request', {}).get('params', {}),
-                            'body': result.get('request', {}).get('body', {}),
-                            'duration_ms': http_result.get('elapsed_ms', 0),
-                            'status_code': http_result.get('status_code'),
-                            'response_body': http_result.get('response')
-                        },
-                        'analysis': {
-                            'passed': assertion.get('passed', False),
-                            'reason': assertion.get('reason', ''),
-                            'actual_result': assertion.get('actual_result', '')
-                        }
-                    }
-                ]
+                'step_results': step_results,
+                'db_validation': db_validation  # 保留原始db_validation供后续使用
             }
             results.append(converted)
 
@@ -865,6 +914,88 @@ class ReportGenerator:
 
                     # 验证详情 - 显示预期规则和实际结果
                     validation_details = ""
+                    db_details = ""
+
+                    # 获取数据库验证信息
+                    db_validation = result.get('db_validation', {})
+                    if db_validation:
+                        db_operation = db_validation.get('operation', 'unknown')
+                        db_change_type = db_validation.get('change_type', 'unknown')
+                        db_before = db_validation.get('before_state')
+                        db_after = db_validation.get('after_state')
+                        db_success = db_validation.get('success', False)
+
+                        # 格式化数据库状态
+                        def format_db_state(state):
+                            if state is None:
+                                return "无数据"
+                            display = {k: v for k, v in state.items() if k not in ['_row', '_cursor']}
+                            return json.dumps(display, indent=2, ensure_ascii=False, default=str)[:500]
+
+                        before_display = format_db_state(db_before)
+                        after_display = format_db_state(db_after)
+
+                        # 判断是否为写操作
+                        write_operations = ['insert', 'create', 'add', 'update', 'modify', 'edit', 'delete', 'remove']
+                        is_write = db_operation in write_operations
+
+                        # 根据操作类型显示不同的标签
+                        if db_operation in ['insert', 'create', 'add']:
+                            db_op_label = "新增数据"
+                            db_change_label = "创建记录"
+                        elif db_operation in ['update', 'modify', 'edit']:
+                            db_op_label = "更新数据"
+                            db_change_label = "更新记录"
+                        elif db_operation in ['delete', 'remove']:
+                            db_op_label = "删除数据"
+                            db_change_label = "删除记录"
+                        else:
+                            db_op_label = "查询数据"
+                            db_change_label = "查询结果"
+
+                        # 查询操作不显示验证状态
+                        if is_write:
+                            db_status = "通过" if db_success else "失败"
+                            db_status_class = "passed" if db_success else "failed"
+                            status_row = f'''
+                                <tr>
+                                    <td class="label">验证状态</td>
+                                    <td class="value">
+                                        <span class="validation-status {db_status_class}">{db_status}</span>
+                                    </td>
+                                </tr>'''
+                        else:
+                            status_row = ""
+
+                        db_details = f"""
+                        <div class="db-details">
+                            <h4>数据库{'验证' if is_write else '数据'}</h4>
+                            <table class="details-table">
+                                <tr>
+                                    <td class="label">操作类型</td>
+                                    <td class="value">{db_op_label}</td>
+                                </tr>
+                                {status_row}
+                            </table>
+                            <details open>
+                                <summary>{'执行前' if is_write else '查询结果'}</summary>
+                                <pre class="code-block small">{before_display if is_write else after_display if after_display else before_display}</pre>
+                            </details>
+                            """
+
+                        # 添加执行后数据的条件逻辑
+                        if is_write and after_display != "无数据":
+                            db_details += f"""
+                            <details>
+                                <summary>执行后数据</summary>
+                                <pre class="code-block small">{after_display}</pre>
+                            </details>
+                            """
+
+                        db_details += """
+                        </div>
+                        """
+
                     if analysis:
                         expected = result.get('validation', {})  # 预期验证规则
                         actual_result = analysis.get('actual_result', '')
@@ -938,6 +1069,7 @@ class ReportGenerator:
         {token_details}
         {response_details}
         {validation_details}
+        {db_details}
         {failure_display}
     </div>
 """
@@ -1290,6 +1422,16 @@ class ReportGenerator:
         .validation-status.failed {{
             background: #fee2e2;
             color: #dc2626;
+        }}
+        .db-details {{
+            padding: 15px 20px;
+            border-bottom: 1px solid var(--border-color);
+            background: #f0fdf4;
+        }}
+        .db-details h4 {{
+            margin: 0 0 12px 0;
+            color: #166534;
+            font-size: 14px;
         }}
         .code-block.small {{
             background: #1e293b;

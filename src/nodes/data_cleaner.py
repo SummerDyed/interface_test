@@ -349,6 +349,16 @@ class DataCleaner:
                                     param_info['example'] = schema['example']
                                 if 'enum' in schema:
                                     param_info['enum_values'] = schema['enum']
+                                # 获取数值范围约束（用于边界值测试）
+                                if 'minimum' in schema:
+                                    param_info['minimum'] = schema['minimum']
+                                if 'maximum' in schema:
+                                    param_info['maximum'] = schema['maximum']
+                                # 获取字符串长度约束
+                                if 'minLength' in schema:
+                                    param_info['minLength'] = schema['minLength']
+                                if 'maxLength' in schema:
+                                    param_info['maxLength'] = schema['maxLength']
 
                             parameters.append(param_info)
 
@@ -471,6 +481,18 @@ class DataCleaner:
             # 获取枚举值
             if 'enum' in field_schema:
                 field_info['enum_values'] = field_schema['enum']
+
+            # 获取数值范围约束（用于边界值测试）
+            if 'minimum' in field_schema:
+                field_info['minimum'] = field_schema['minimum']
+            if 'maximum' in field_schema:
+                field_info['maximum'] = field_schema['maximum']
+
+            # 获取字符串长度约束
+            if 'minLength' in field_schema:
+                field_info['minLength'] = field_schema['minLength']
+            if 'maxLength' in field_schema:
+                field_info['maxLength'] = field_schema['maxLength']
 
             # 处理嵌套 $ref
             if '$ref' in field_schema:
@@ -807,45 +829,48 @@ class DataCleaner:
                 # 判断使用 body 还是 query
                 is_body_param = param_in == 'body' and use_body
 
+                # 构建参数列表字符串
+                params_list_str = '\n'.join([
+                    f"- {p['name']} ({p['type']}, {'必填' if p['required'] else '可选'})"
+                    f"{', 枚举值: ' + str(p['enum']) if p['enum'] else ''}"
+                    f": {p['desc']}"
+                    for p in params_desc
+                ])
+
                 # 1. 有效等价类 - 必填参数使用有效值
                 if p['required']:
-                    param_val = example_val
-                    # 计算JSON中的参数值格式
-                    if param_type == 'string' and p['example']:
-                        json_param_val = f'"{param_val}"'
-                    else:
-                        json_param_val = str(param_val)
-
-                    # 构建测试用的请求数据
+                    # 构建测试用的请求数据（使用占位符，不包含具体值）
                     if is_body_param:
-                        # POST/PUT/PATCH: 使用完整 body，其他参数用有效值
+                        # POST/PUT/PATCH: 使用完整 body，被测参数用占位符
                         test_body = body_example.copy()
-                        test_body[param_name] = p['example'] if p['example'] else param_val
+                        test_body[param_name] = f'<{param_type}_有效值>'
                         request_body_str = json_module.dumps(test_body, ensure_ascii=False)
                         request_part = f'"body":{request_body_str}'
                     else:
                         # GET/DELETE: 使用 query params，包含所有参数
-                        params_json = _build_params_with_default(param_name, p['example'])
+                        params_json = _build_params_with_default(param_name, f'<{param_type}_有效值>')
                         request_body_str = '{}'
                         request_part = f'"params":{params_json}'
 
                     entries.append({
                         'case_id': f'VEL_{param_name.upper()[:8]}_001',
-                        'title': f'{param_name}使用有效值测试',
-                        'description': f'{summary}接口，{param_name}({param_type})必填参数使用有效值{param_val}',
+                        'title': f'{param_name}有效值测试',
+                        'description': f'{summary}接口，{param_name}({param_type})必填参数使用有效值',
                         'prompt': f'''接口信息：
 - 路径: {method} {path}
 - 名称: {summary}
 - 描述: {description or "无"}
 - URL: {full_url}
 
+参数列表：
+{params_list_str}
+
 测试要求：
 - 测试参数: {param_name} ({param_type}, 必填)
-- 使用有效值: {param_val}
-- 描述: {p['desc'] or "无"}
+- 测试类型: 有效等价类（使用符合约束的有效值）
 
 请生成1个测试用例JSON：
-{{"case_id":"VEL_{param_name.upper()[:8]}_001","title":"{param_name}有效值测试","category":"valid_eq","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":200,"expect_data_exists":true}}}}]''',
+[{{"case_id":"VEL_{param_name.upper()[:8]}_001","title":"{param_name}有效值测试","category":"valid_eq","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":200,"expect_data_exists":true}}}}]''',
                         'context': {
                             'method': method,
                             'path': path,
@@ -853,38 +878,40 @@ class DataCleaner:
                             'description': description,
                             'response_fields': self._get_response_fields(response_schema),
                             'is_required': False,  # 有效值测试，期望服务器成功处理
-                            'param_name': param_name
+                            'param_name': param_name,
+                            'request_parameters': parameters  # 传递完整参数定义
                         }
                     })
 
-                    # 2. 无效等价类 - 必填参数使用无效值（空字符串）
+                    # 2. 无效等价类 - 必填参数使用无效值（空值）
                     if is_body_param:
                         test_body = body_example.copy()
-                        test_body[param_name] = ""
+                        test_body[param_name] = f'<{param_type}_空值>'
                         request_body_str = json_module.dumps(test_body, ensure_ascii=False)
                         request_part = f'"body":{request_body_str}'
                     else:
                         # GET/DELETE: 使用 query params，包含所有参数
-                        params_json = _build_params_with_default(param_name, "")
+                        params_json = _build_params_with_default(param_name, f'<{param_type}_空值>')
                         request_part = f'"params":{params_json}'
 
                     entries.append({
                         'case_id': f'INV_{param_name.upper()[:8]}_001',
-                        'title': f'{param_name}使用空值测试',
-                        'description': f'{summary}接口，{param_name}({param_type})必填参数使用空字符串',
+                        'title': f'{param_name}空值测试',
+                        'description': f'{summary}接口，{param_name}({param_type})必填参数使用空值',
                         'prompt': f'''接口信息：
 - 路径: {method} {path}
 - 名称: {summary}
-- 描述: {description or "无"}
 - URL: {full_url}
+
+参数列表：
+{params_list_str}
 
 测试要求：
 - 测试参数: {param_name} ({param_type}, 必填)
-- 使用空值: ""
-- 描述: {p['desc'] or "无"}
+- 测试类型: 无效等价类-空值（使用空值测试必填约束）
 
 请生成1个测试用例JSON：
-{{"case_id":"INV_{param_name.upper()[:8]}_001","title":"{param_name}空值测试","category":"invalid_eq","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"空"}}}}]''',
+[{{"case_id":"INV_{param_name.upper()[:8]}_001","title":"{param_name}空值测试","category":"invalid_eq","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_data_exists":false}}}}]''',
                         'context': {
                             'method': method,
                             'path': path,
@@ -892,7 +919,8 @@ class DataCleaner:
                             'description': description,
                             'response_fields': self._get_response_fields(response_schema),
                             'is_required': True,  # 标记为必填参数
-                            'param_name': param_name
+                            'param_name': param_name,
+                            'request_parameters': parameters
                         }
                     })
 
@@ -900,12 +928,12 @@ class DataCleaner:
                     if param_type in ['integer', 'number']:
                         if is_body_param:
                             test_body = body_example.copy()
-                            test_body[param_name] = "abc"
+                            test_body[param_name] = f'<{param_type}_类型错误>'
                             request_body_str = json_module.dumps(test_body, ensure_ascii=False)
                             request_part = f'"body":{request_body_str}'
                         else:
                             # GET/DELETE: 使用 query params，包含所有参数
-                            params_json = _build_params_with_default(param_name, "abc")
+                            params_json = _build_params_with_default(param_name, f'<{param_type}_类型错误>')
                             request_part = f'"params":{params_json}'
 
                         entries.append({
@@ -936,40 +964,22 @@ class DataCleaner:
 
                     # 4. 边界值 - 数字类型参数
                     if param_type in ['integer', 'number']:
-                        # 获取示例值用于计算边界值
-                        example_num = p.get('example', 0)
-                        if isinstance(example_num, str):
-                            try:
-                                example_num = float(example_num)
-                            except (ValueError, TypeError):
-                                example_num = 0
-                        elif not isinstance(example_num, (int, float)):
-                            example_num = 0
-
-                        # 4.1 负数边界值（如果 example > 0，测试 example-1；如果 example <= 0，测试 -1）
-                        if example_num > 0:
-                            negative_val = example_num - 1
-                        else:
-                            negative_val = -1
-
-                        # 如果负数边界值小于0（业务允许的最小值），则测试
-                        # age 参数 minimum 是 0，所以负数应该是无效的
-                        boundary_val = negative_val
+                        # 4.1 负数边界值测试 - 使用占位符，由后续处理程序生成正确的边界值
                         case_id_bnd = f'BND_{param_name.upper()[:6]}_NEG'
 
                         if is_body_param:
                             test_body = body_example.copy()
-                            test_body[param_name] = boundary_val
+                            test_body[param_name] = f'<{param_type}_负值边界>'
                             request_body_str = json_module.dumps(test_body, ensure_ascii=False)
                             request_part = f'"body":{request_body_str}'
                         else:
-                            params_json = _build_params_with_default(param_name, boundary_val)
+                            params_json = _build_params_with_default(param_name, f'<{param_type}_负值边界>')
                             request_part = f'"params":{params_json}'
 
                         entries.append({
                             'case_id': case_id_bnd,
                             'title': f'{param_name}负数边界值测试',
-                            'description': f'{summary}接口，{param_name}={boundary_val}负数边界值测试',
+                            'description': f'{summary}接口，{param_name}负数边界值测试（小于minimum的值）',
                             'prompt': f'''接口信息：
 - 路径: {method} {path}
 - 名称: {summary}
@@ -978,11 +988,11 @@ class DataCleaner:
 
 测试要求：
 - 测试参数: {param_name} ({param_type}, 必填)
-- 负数边界值: {boundary_val}
+- 边界值类型: 负数边界值（小于minimum的值）
 - 描述: {p['desc'] or "无"}
 
 请生成1个测试用例JSON：
-{{"case_id":"{case_id_bnd}","title":"{param_name}={boundary_val}","category":"boundary","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"参数"}}}}]''',
+{{"case_id":"{case_id_bnd}","title":"{param_name}负数边界值","category":"boundary","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"参数"}}}}]''',
                             'context': {
                                 'method': method,
                                 'path': path,
@@ -993,23 +1003,21 @@ class DataCleaner:
                         })
 
                         # 4.2 浮点边界值测试（测试 0.01 或更小的值）
-                        # 对于整数类型，测试 0.01 来验证是否接受浮点数
-                        float_val = 0.01
                         case_id_bnd = f'BND_{param_name.upper()[:6]}_FLT'
 
                         if is_body_param:
                             test_body = body_example.copy()
-                            test_body[param_name] = float_val
+                            test_body[param_name] = f'<{param_type}_浮点边界>'
                             request_body_str = json_module.dumps(test_body, ensure_ascii=False)
                             request_part = f'"body":{request_body_str}'
                         else:
-                            params_json = _build_params_with_default(param_name, float_val)
+                            params_json = _build_params_with_default(param_name, f'<{param_type}_浮点边界>')
                             request_part = f'"params":{params_json}'
 
                         entries.append({
                             'case_id': case_id_bnd,
                             'title': f'{param_name}浮点边界值测试',
-                            'description': f'{summary}接口，{param_name}={float_val}浮点边界值测试',
+                            'description': f'{summary}接口，{param_name}浮点边界值测试（整数类型传入浮点数）',
                             'prompt': f'''接口信息：
 - 路径: {method} {path}
 - 名称: {summary}
@@ -1018,11 +1026,11 @@ class DataCleaner:
 
 测试要求：
 - 测试参数: {param_name} ({param_type}, 必填)
-- 浮点边界值: {float_val}
+- 边界值类型: 浮点边界值（整数类型传入浮点数）
 - 描述: {p['desc'] or "无"}
 
 请生成1个测试用例JSON：
-{{"case_id":"{case_id_bnd}","title":"{param_name}={float_val}","category":"boundary","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"参数"}}}}]''',
+{{"case_id":"{case_id_bnd}","title":"{param_name}浮点边界值","category":"boundary","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"参数"}}}}]''',
                             'context': {
                                 'method': method,
                                 'path': path,
@@ -1032,32 +1040,22 @@ class DataCleaner:
                             }
                         })
 
-                        # 4.3 超大数边界值测试（测试 example*10 或 999999999）
-                        if example_num > 0:
-                            large_val = example_num * 10
-                        else:
-                            large_val = 999999999
-
-                        # 检查是否超过 maximum 限制（如果有）
-                        param_max = param.get('maximum', None)
-                        if param_max is not None and large_val > param_max:
-                            large_val = param_max + 1
-
+                        # 4.3 超大数边界值测试
                         case_id_bnd = f'BND_{param_name.upper()[:6]}_LAR'
 
                         if is_body_param:
                             test_body = body_example.copy()
-                            test_body[param_name] = large_val
+                            test_body[param_name] = f'<{param_type}_超大数边界>'
                             request_body_str = json_module.dumps(test_body, ensure_ascii=False)
                             request_part = f'"body":{request_body_str}'
                         else:
-                            params_json = _build_params_with_default(param_name, large_val)
+                            params_json = _build_params_with_default(param_name, f'<{param_type}_超大数边界>')
                             request_part = f'"params":{params_json}'
 
                         entries.append({
                             'case_id': case_id_bnd,
                             'title': f'{param_name}超大数边界值测试',
-                            'description': f'{summary}接口，{param_name}={large_val}超大数边界值测试',
+                            'description': f'{summary}接口，{param_name}超大数边界值测试（大于maximum的值）',
                             'prompt': f'''接口信息：
 - 路径: {method} {path}
 - 名称: {summary}
@@ -1066,11 +1064,11 @@ class DataCleaner:
 
 测试要求：
 - 测试参数: {param_name} ({param_type}, 必填)
-- 超大数边界值: {large_val}
+- 边界值类型: 超大数边界值（大于maximum的值）
 - 描述: {p['desc'] or "无"}
 
 请生成1个测试用例JSON：
-{{"case_id":"{case_id_bnd}","title":"{param_name}={large_val}","category":"boundary","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"参数"}}}}]''',
+{{"case_id":"{case_id_bnd}","title":"{param_name}超大数边界值","category":"boundary","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"参数"}}}}]''',
                             'context': {
                                 'method': method,
                                 'path': path,
@@ -1080,22 +1078,57 @@ class DataCleaner:
                             }
                         })
 
+                        # 4.4 零值边界值测试（如果 minimum > 0，测试 0）
+                        # 获取 minimum 值
+                        param_min = param.get('minimum', 0)
+                        if param_min > 0:
+                            case_id_bnd = f'BND_{param_name.upper()[:6]}_ZERO'
+
+                            if is_body_param:
+                                test_body = body_example.copy()
+                                test_body[param_name] = f'<{param_type}_零值边界>'
+                                request_body_str = json_module.dumps(test_body, ensure_ascii=False)
+                                request_part = f'"body":{request_body_str}'
+                            else:
+                                params_json = _build_params_with_default(param_name, f'<{param_type}_零值边界>')
+                                request_part = f'"params":{params_json}'
+
+                            entries.append({
+                                'case_id': case_id_bnd,
+                                'title': f'{param_name}零值边界值测试',
+                                'description': f'{summary}接口，{param_name}零值边界值测试（minimum>0时测试0）',
+                                'prompt': f'''接口信息：
+- 路径: {method} {path}
+- 名称: {summary}
+- 描述: {description or "无"}
+- URL: {full_url}
+
+测试要求：
+- 测试参数: {param_name} ({param_type}, 必填)
+- 边界值类型: 零值边界值（minimum>0时传入0）
+- 描述: {p['desc'] or "无"}
+
+请生成1个测试用例JSON：
+{{"case_id":"{case_id_bnd}","title":"{param_name}零值边界值","category":"boundary","request":{{"method":"{method}","url":"{full_url}",{request_part},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"参数"}}}}]''',
+                                'context': {
+                                    'method': method,
+                                    'path': path,
+                                    'summary': summary,
+                                    'description': description,
+                                    'response_fields': self._get_response_fields(response_schema)
+                                }
+                            })
+
                     # 5. 边界值 - 字符串类型参数（超长字符串）
                     if param_type == 'string':
-                        # 超长字符串边界值（基于示例值动态计算）
-                        example_val = p.get('example', '')
-                        example_len = len(str(example_val)) if example_val else 0
-                        # 目标长度：示例值的10倍，最小100字符
-                        long_str_len = max(example_len * 10, 100)
-                        long_str = 'a' * long_str_len
                         case_id_bnd = f'BND_{param_name.upper()[:6]}_LNG'
 
-                        # 简化body，只包含必填参数，其他用示例值
+                        # 构建body，被测参数使用占位符
                         simple_body = {}
                         for req_p in params_desc:
                             if req_p.get('required', False) or req_p['name'] == param_name:
                                 if req_p['name'] == param_name:
-                                    simple_body[param_name] = long_str
+                                    simple_body[param_name] = '<string_超长字符串边界>'
                                 else:
                                     simple_body[req_p['name']] = req_p.get('example', '')
 
@@ -1104,7 +1137,7 @@ class DataCleaner:
                         entries.append({
                             'case_id': case_id_bnd,
                             'title': f'{param_name}超长字符串边界值测试',
-                            'description': f'{summary}接口，{param_name}超长字符串边界值测试',
+                            'description': f'{summary}接口，{param_name}超长字符串边界值测试（超过maxLength的值）',
                             'prompt': f'''接口信息：
 - 路径: {method} {path}
 - 名称: {summary}
@@ -1113,11 +1146,11 @@ class DataCleaner:
 
 测试要求：
 - 测试参数: {param_name} (string, 必填)
-- 超长字符串: 使用无意义字符串 "a" 重复{long_str_len}次作为参数值（不要有任何格式要求，纯粹{long_str_len}个a）
+- 边界值类型: 超长字符串边界值（超过maxLength限制的值）
 - 描述: {p['desc'] or "无"}
 
-请严格按照以下JSON格式生成测试用例，body中{param_name}的值必须是完整的{long_str_len}个a：
-{{"case_id":"{case_id_bnd}","title":"{param_name}={long_str_len}字符","category":"boundary","request":{{"method":"{method}","url":"{full_url}","body":{request_body_str},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"参数"}}}}]''',
+请生成1个测试用例JSON：
+{{"case_id":"{case_id_bnd}","title":"{param_name}超长字符串边界值","category":"boundary","request":{{"method":"{method}","url":"{full_url}","body":{request_body_str},"headers":{{}}}},"assertion":{{"expect_status":400,"expect_error_contains":"参数"}}}}]''',
                             'context': {
                                 'method': method,
                                 'path': path,

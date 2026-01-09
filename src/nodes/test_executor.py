@@ -14,6 +14,7 @@ from typing import Any, Dict, List
 
 from src.nodes.data_preparer import DataPreparer, DynamicValueResolver
 from src.nodes.db_manager import DBManager
+from src.nodes.db_validator import DBValidator
 from src.nodes.http_executor import HTTPExecutor
 from src.nodes.response_analyzer import ResponseAnalyzer
 
@@ -49,8 +50,6 @@ class TestExecutor:
         self.timeout = config.get('test', {}).get('http_timeout', 30)
         self.http_executor = HTTPExecutor(config)
         self.response_analyzer = ResponseAnalyzer(config, llm_client)
-        print(f"[DEBUG] response_analyzer type: {type(self.response_analyzer)}")
-        print(f"[DEBUG] response_analyzer methods: {[m for m in dir(self.response_analyzer) if not m.startswith('_')]}")
         self.results_dir = Path("test_results")
         self.timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
 
@@ -58,13 +57,19 @@ class TestExecutor:
         db_config = config.get('database', {})
         self.db_manager = None
         self.data_preparer = None
+        self.db_validator = None
         if db_config.get('enabled', False):
             self.db_manager = DBManager(db_config)
             if self.db_manager.connect():
                 self.data_preparer = DataPreparer(self.db_manager)
-                print("[DB] 数据库连接成功，事务回滚功能已启用")
+                # DBValidator 期望的配置格式是 {'database': {...}}
+                self.db_validator = DBValidator({'database': db_config})
+                if self.db_validator.connect():
+                    print("[DB] 数据库连接成功，事务回滚和数据库验证功能已启用")
+                else:
+                    print("[DB] 数据库连接成功，但数据库验证功能不可用")
             else:
-                print("[DB] 数据库连接失败，事务回滚功能不可用")
+                print("[DB] 数据库连接失败，事务回滚和数据库验证功能不可用")
 
     def run(self, combined_data: Dict[str, Any], test_source_file: str = '', test_result_files: List[str] = None) -> Dict[str, Any]:
         """执行测试用例
@@ -294,6 +299,20 @@ class TestExecutor:
             if transaction_started:
                 print(f"  [TX] {case_id} - 事务已开启")
 
+        # ===== 2.5 数据库验证：执行前查询 =====
+        database_change = None
+        before_state = None
+        if self.db_validator and test_case.get('database_check', {}).get('enabled'):
+            # 合并 setup_result 到 test_case 中供动态值解析使用
+            test_case_with_setup = dict(test_case)
+            if setup_result:
+                test_case_with_setup.setdefault('setup', {})['result'] = setup_result
+            before_state = self.db_validator.before_request(test_case_with_setup)
+            if before_state is not None:
+                print(f"  [DB] {case_id} - 执行前查询成功")
+            else:
+                print(f"  [DB] {case_id} - 执行前查询无数据（可能是 INSERT 操作）")
+
         # ===== 3. 执行测试 =====
         step_results = []
         all_passed = True
@@ -346,17 +365,31 @@ class TestExecutor:
             elif request:
                 execution_result = self._execute_request(request)
 
+                # ===== 3.5 数据库验证：执行后查询和对比 =====
+                after_state = None
+                if self.db_validator and test_case.get('database_check', {}).get('enabled'):
+                    test_case_with_setup = dict(test_case)
+                    if setup_result:
+                        test_case_with_setup.setdefault('setup', {})['result'] = setup_result
+                    after_state = self.db_validator.after_request(test_case_with_setup)
+
+                    # 获取数据库变化对比
+                    database_change = self.db_validator.compare(before_state, after_state, test_case_with_setup)
+
                 # 分析响应
                 if execution_result.get('success', False):
                     # 构建 case_info 用于 LLM 分析
+                    expected = test_case.get('expected', {})
                     case_info = {
                         'case_id': case_id,
                         'expected_result': expected.get('response', {}),
                         'expected_status_code': str(expected.get('status_code', 200))
                     }
-                    # 使用 LLM 进行响应分析
+                    # 使用 LLM 进行响应分析（包含数据库变化信息）
                     api_data = test_case.get('api_info', {})
-                    analysis = self.response_analyzer.analyze(case_info, execution_result, api_data)
+                    analysis = self.response_analyzer.analyze(
+                        case_info, execution_result, api_data, database_change
+                    )
                 else:
                     analysis = {
                         'passed': False,
@@ -382,18 +415,20 @@ class TestExecutor:
         if transaction_started:
             # 判断是否对数据库产生了修改
             # GET 请求通常不修改数据，不需要回滚
-            # POST/PUT/PATCH/DELETE 会修改数据，需要回滚
+            # POST/PUT/PATCH/DELETE 会修改数据，默认提交（不回滚）
+            # 用户可以在用例中设置 transaction=false 来禁用事务
             should_rollback = self._should_rollback(request, test_steps)
             if should_rollback:
+                # 回滚事务（如果明确需要回滚）
                 self.db_manager.rollback()
                 print(f"  [TX] {case_id} - 数据已回滚")
             else:
-                # GET 请求，不回滚（事务自动提交）
+                # 提交事务（默认行为：实际写入数据）
                 self.db_manager.commit() if self.db_manager.in_transaction else None
-                print(f"  [TX] {case_id} - 查询操作，事务已提交")
+                print(f"  [TX] {case_id} - 数据已提交（实际写入）")
 
         # 返回测试结果
-        return {
+        result = {
             'case_id': case_id,
             'title': test_case.get('title', ''),
             'passed': all_passed,
@@ -401,6 +436,12 @@ class TestExecutor:
             'step_results': step_results,
             'executed_at': datetime.utcnow().isoformat(),
         }
+
+        # 如果有数据库验证结果，也添加到返回中
+        if database_change:
+            result['database_change'] = database_change
+
+        return result
 
     def _should_rollback(self, request: Dict[str, Any], test_steps: List[Dict]) -> bool:
         """判断是否应该回滚事务
@@ -443,10 +484,8 @@ class TestExecutor:
         Returns:
             解析后的请求
         """
-        if not setup_result:
-            return request
-
-        resolver = DynamicValueResolver(setup_result)
+        # 即使没有 setup_result，也要解析随机值等内置动态值
+        resolver = DynamicValueResolver(setup_result or {})
         return resolver.resolve(request)
 
     def _execute_step_with_setup(self, step: Dict[str, Any], setup_result: Dict[str, Any]) -> Dict[str, Any]:
@@ -466,6 +505,9 @@ class TestExecutor:
         """
         import requests
         import time
+
+        # 解析请求中的动态值（如 ${random_int:...}）
+        request = self._resolve_request_values(request, {})
 
         method = request.get('method', 'GET')
         url = request.get('url', '')

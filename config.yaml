@@ -17,16 +17,16 @@ test_server:
   services:
     maiban-user:
       url: http://120.79.173.8:8201/maiban-user
-      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiZFljYVU0MDl3a2NzZVdZODlhOHY3eG15YWRYUFc1cHEifQ.XvS0owL1D-lHmcz-XQ1GIhNnKiDQP0Inai4PznDJzZA
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiVGY0clJSd2NsbzVZOElqMlVobldEVmk3RjNEaHNtcjQifQ.JiWaliZ0Y0Czk1nosTJoYcncdpDjMP7Lq3RSvJSvA28
     maiban-nurse:
       url: http://120.79.173.8:8201/maiban-nurse
-      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiMGNVVk5iZEUzWElHT0ttNFM1VHB1elppbzJrODFhbnAifQ.ApsLWU_97DqGPddDI3FY2qsPidAkBhjOkh5qF1pSjN0
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiS1g4S2NTUVhkVE9QeXF3Vk5MS3R3RWxLVWhPUFZpQUMifQ.Dq1eW6xZb7RSU2qtkh_-4fk4XSpeUTprQTSY3KdqgRs
     maiban-auth:
       url: http://120.79.173.8:8201/maiban-auth
       token: ${MAIBAN_AUTH_TOKEN}
     maiban-admin:
       url: http://120.79.173.8:8201/maiban-admin
-      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjMsInJuU3RyIjoiZWRmQTFUTkI0OHFsbDVDMXJhY0FSY3EwcmUzUFZQaGoifQ.Awwwm9AvI1tKQSXRmQDItY5_KclO64kzSi432yMG6c8
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjMsInJuU3RyIjoiVzRsVXhVcGdyd09qWENPZHlLbDdjRVN6S2htYllmM2MifQ.809I-wFbGnamsMjkp8tFzKqKzylrZL0imooLeH6hoFc
   directory_mapping:
     user: maiban-user
     nurse: maiban-nurse
@@ -41,3 +41,25 @@ database:
   password: maiban_test_123
   database: mainban_test_db
   charset: utf8mb4
+  # 连接池配置
+  pool_enabled: true
+  pool_max: 10
+  pool_min: 2
+  pool_max_cached: 5
+  # 数据库验证默认配置
+  database_check:
+    default_table: ums_family_member
+    default_operation: insert
+    # 表名映射：根据API路径推断表名
+    table_mapping:
+      family: ums_family
+      member: ums_family_member
+      user: ums_member
+      admin: ums_admin
+
+# 执行配置
+execution:
+  # 并行执行开关（true=启用并行，false=顺序执行）
+  parallel_enabled: false
+  # 并行工作线程数（仅在parallel_enabled=true时生效）
+  parallel_workers: 4

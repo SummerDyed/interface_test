@@ -2,6 +2,7 @@
 数据库管理器模块
 
 提供数据库连接池管理和事务控制功能，支持 MySQL、PostgreSQL、SQLite。
+支持连接池模式，用于并行测试执行时的数据隔离。
 """
 
 import logging
@@ -15,11 +16,14 @@ class DBManager:
     """数据库事务管理器
 
     负责数据库连接管理、事务控制和SQL执行。
+    支持连接池模式，用于并行测试执行时的数据隔离。
 
     Attributes:
         config: 数据库配置字典
-        _connection: 当前数据库连接
-        _pool: 连接池（如果使用）
+        db_type: 数据库类型
+        _connection: 当前数据库连接（单连接模式）
+        _pool: 连接池（连接池模式）
+        _in_transaction: 是否在事务中
     """
 
     def __init__(self, config: Dict[str, Any]) -> None:
@@ -33,6 +37,66 @@ class DBManager:
         self._connection = None
         self._pool = None
         self._in_transaction = False
+        self._pool_enabled = config.get('pool_enabled', False)
+
+        # 如果启用连接池，初始化连接池
+        if self._pool_enabled and self._pool is None:
+            self._init_pool()
+
+    def _init_pool(self) -> None:
+        """初始化数据库连接池
+
+        使用 DBUtils.PooledDB 实现连接池，支持并行测试执行时的数据隔离。
+        每个用例从池中获取独立连接，用完后归还连接池。
+        """
+        try:
+            import pymysql
+            from dbutils.pooled_db import PooledDB
+
+            pool_config = {
+                'creator': pymysql,
+                'maxconnections': self.config.get('pool_max', 10),
+                'mincached': self.config.get('pool_min', 2),
+                'maxcached': self.config.get('pool_max_cached', 5),
+                'blocking': True,  # 等待可用连接
+                'host': self.config.get('host', 'localhost'),
+                'port': self.config.get('port', 3306),
+                'user': self.config.get('username', 'root'),
+                'password': self.config.get('password', ''),
+                'database': self.config.get('database', ''),
+                'charset': self.config.get('charset', 'utf8mb4'),
+            }
+            self._pool = PooledDB(**pool_config)
+            logger.info("MySQL 连接池初始化成功")
+        except ImportError:
+            logger.warning("DBUtils 未安装，连接池功能不可用。请运行: pip install dbutils")
+            self._pool_enabled = False
+        except Exception as e:
+            logger.error(f"连接池初始化失败: {e}")
+            self._pool_enabled = False
+
+    def get_connection(self):
+        """从连接池获取数据库连接
+
+        Returns:
+            数据库连接对象
+
+        Usage:
+            conn = db_manager.get_connection()
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute("SELECT ...")
+            finally:
+                conn.close()  # 归还连接池
+        """
+        if self._pool_enabled and self._pool:
+            return self._pool.connection()
+        elif self._connection:
+            return self._connection
+        else:
+            # 降级到单连接模式
+            self.connect()
+            return self._connection
 
     def connect(self) -> bool:
         """建立数据库连接

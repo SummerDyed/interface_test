@@ -267,7 +267,7 @@ class DataPreparer:
 class DynamicValueResolver:
     """动态值解析器
 
-    用于在请求中解析 ${setup.table.field} 格式的动态值。
+    用于在请求中解析 ${setup.table.field} 格式的动态值，以及内置动态值。
     """
 
     def __init__(self, setup_result: Dict[str, Any]) -> None:
@@ -288,12 +288,65 @@ class DynamicValueResolver:
             解析后的值
         """
         if isinstance(value, str):
+            # 首先解析内置动态值
+            resolved = self._resolve_template(value)
+            if resolved != value:
+                return resolved
+            # 然后解析引用
             return self._resolve_reference(value)
         elif isinstance(value, dict):
             return {k: self.resolve(v) for k, v in value.items()}
         elif isinstance(value, list):
             return [self.resolve(item) for item in value]
         return value
+
+    def _resolve_template(self, template: str) -> Any:
+        """解析内置模板变量
+
+        Args:
+            template: 模板字符串
+
+        Returns:
+            解析后的值
+        """
+        if not isinstance(template, str):
+            return template
+
+        # ${uuid} -> 唯一ID
+        if template == '${uuid}':
+            return str(uuid.uuid4())[:8]
+
+        # ${timestamp} -> 时间戳
+        if template == '${timestamp}':
+            import time
+            return int(time.time())
+
+        # ${random} -> 随机字符串
+        if template == '${random}':
+            return str(uuid.uuid4())[:8]
+
+        # ${now} -> ISO 格式时间
+        if template == '${now}':
+            from datetime import datetime
+            return datetime.now().isoformat()
+
+        # ${date} -> 日期
+        if template == '${date}':
+            from datetime import datetime
+            return datetime.now().strftime('%Y-%m-%d')
+
+        # ${random_int:min,max} -> 随机整数（替换字符串中的所有匹配项）
+        def replace_random_int(match):
+            import random
+            min_val = int(match.group(1))
+            max_val = int(match.group(2))
+            return str(random.randint(min_val, max_val))
+
+        resolved = re.sub(r'\$\{random_int:(\d+),(\d+)\}', replace_random_int, template)
+        if resolved != template:
+            return resolved
+
+        return template
 
     def _resolve_reference(self, value: str) -> Any:
         """解析引用
