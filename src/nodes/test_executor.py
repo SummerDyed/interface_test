@@ -65,7 +65,9 @@ class TestExecutor:
                 # DBValidator 期望的配置格式是 {'database': {...}}
                 self.db_validator = DBValidator({'database': db_config})
                 if self.db_validator.connect():
-                    print("[DB] 数据库连接成功，事务回滚和数据库验证功能已启用")
+                    # 启用变更追踪器
+                    self.db_validator.enable_tracker(self.db_manager)
+                    print("[DB] 数据库连接成功，事务回滚和数据库验证功能已启用（含变更追踪器）")
                 else:
                     print("[DB] 数据库连接成功，但数据库验证功能不可用")
             else:
@@ -275,6 +277,9 @@ class TestExecutor:
             用例执行结果
         """
         case_id = test_case.get('case_id', 'Unknown')
+        # 设置当前用例ID，用于动态值解析生成唯一数据
+        self._current_case_id = case_id
+
         use_transaction = test_case.get('transaction', False) and self.db_manager is not None
 
         # 数据准备结果
@@ -299,19 +304,30 @@ class TestExecutor:
             if transaction_started:
                 print(f"  [TX] {case_id} - 事务已开启")
 
-        # ===== 2.5 数据库验证：执行前查询 =====
+        # ===== 2.5 数据库验证：执行前查询/快照 =====
         database_change = None
         before_state = None
-        if self.db_validator and test_case.get('database_check', {}).get('enabled'):
+        db_check = test_case.get('database_check', {})
+        use_tracker = db_check.get('use_tracker', False)  # 是否使用追踪器
+
+        if self.db_validator and db_check.get('enabled'):
             # 合并 setup_result 到 test_case 中供动态值解析使用
             test_case_with_setup = dict(test_case)
             if setup_result:
                 test_case_with_setup.setdefault('setup', {})['result'] = setup_result
-            before_state = self.db_validator.before_request(test_case_with_setup)
-            if before_state is not None:
-                print(f"  [DB] {case_id} - 执行前查询成功")
+
+            if use_tracker and self.db_validator.tracker:
+                # 使用追踪器方案：创建快照
+                url = request.get('url', '') if request else ''
+                self.db_validator.snapshot_for_tracker(url)
+                print(f"  [DB] {case_id} - 追踪器快照已创建")
             else:
-                print(f"  [DB] {case_id} - 执行前查询无数据（可能是 INSERT 操作）")
+                # 原有方案：执行前查询
+                before_state = self.db_validator.before_request(test_case_with_setup)
+                if before_state is not None:
+                    print(f"  [DB] {case_id} - 执行前查询成功")
+                else:
+                    print(f"  [DB] {case_id} - 执行前查询无数据（可能是 INSERT 操作）")
 
         # ===== 3. 执行测试 =====
         step_results = []
@@ -365,16 +381,23 @@ class TestExecutor:
             elif request:
                 execution_result = self._execute_request(request)
 
-                # ===== 3.5 数据库验证：执行后查询和对比 =====
+                # ===== 3.5 数据库验证：执行后查询/变更检测 =====
                 after_state = None
                 if self.db_validator and test_case.get('database_check', {}).get('enabled'):
                     test_case_with_setup = dict(test_case)
                     if setup_result:
                         test_case_with_setup.setdefault('setup', {})['result'] = setup_result
-                    after_state = self.db_validator.after_request(test_case_with_setup)
 
-                    # 获取数据库变化对比
-                    database_change = self.db_validator.compare(before_state, after_state, test_case_with_setup)
+                    if use_tracker and self.db_validator.tracker:
+                        # 使用追踪器方案：检测变更
+                        url = request.get('url', '') if request else ''
+                        database_change = self.db_validator.detect_changes_with_tracker(url)
+                        print(f"  [DB] {case_id} - 追踪器检测完成: {database_change.get('change_type', 'unknown')}")
+                    else:
+                        # 原有方案：执行后查询并对比
+                        after_state = self.db_validator.after_request(test_case_with_setup)
+                        # 获取数据库变化对比
+                        database_change = self.db_validator.compare(before_state, after_state, test_case_with_setup)
 
                 # 分析响应
                 if execution_result.get('success', False):
@@ -484,12 +507,12 @@ class TestExecutor:
         Returns:
             解析后的请求
         """
-        # 即使没有 setup_result，也要解析随机值等内置动态值
-        resolver = DynamicValueResolver(setup_result or {})
+        # 派生 resolver 时传入 case_id
+        case_id = self._current_case_id if hasattr(self, '_current_case_id') else ''
+        resolver = DynamicValueResolver(setup_result or {}, case_id)
         return resolver.resolve(request)
 
     def _execute_step_with_setup(self, step: Dict[str, Any], setup_result: Dict[str, Any]) -> Dict[str, Any]:
-        """执行步骤（带动态值解析）"""
         # 解析请求中的动态值
         resolved_request = self._resolve_request_values(step, setup_result)
         return self.http_executor.execute_request(resolved_request)
@@ -521,7 +544,23 @@ class TestExecutor:
 
         # 替换 ${TOKEN} 占位符或自动添加认证令牌
         auth_config = self.config.get('auth', {})
-        token = auth_config.get('default_token', '')
+        test_server = self.config.get('test_server', {})
+        services = test_server.get('services', {})
+
+        # 尝试从 URL 匹配服务获取 token
+        token = ''
+        for service_name, service_config in services.items():
+            service_url = service_config.get('url', '')
+            if service_url and url.startswith(service_url):
+                service_token = service_config.get('token', '')
+                if service_token and service_token != '${MAIBAN_AUTH_TOKEN}':
+                    token = service_token
+                    break
+
+        # 如果没有匹配到服务，使用默认 token
+        if not token:
+            token = auth_config.get('default_token', '')
+
         if token:
             headers = dict(headers)
             # 如果没有 Authorization header，自动添加

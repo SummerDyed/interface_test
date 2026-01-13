@@ -268,15 +268,18 @@ class DynamicValueResolver:
     """动态值解析器
 
     用于在请求中解析 ${setup.table.field} 格式的动态值，以及内置动态值。
+    支持并行测试的唯一数据生成。
     """
 
-    def __init__(self, setup_result: Dict[str, Any]) -> None:
+    def __init__(self, setup_result: Dict[str, Any], case_id: str = '') -> None:
         """初始化解析器
 
         Args:
             setup_result: 数据准备结果
+            case_id: 测试用例ID（用于并行测试的唯一数据生成）
         """
         self.setup_result = setup_result
+        self.case_id = case_id
 
     def resolve(self, value: Any) -> Any:
         """解析值中的动态引用
@@ -312,41 +315,45 @@ class DynamicValueResolver:
         if not isinstance(template, str):
             return template
 
+        result = template
+
+        # ${case_id} -> 测试用例ID（用于并行测试唯一数据）
+        if '${case_id}' in result:
+            result = result.replace('${case_id}', self.case_id)
+
         # ${uuid} -> 唯一ID
-        if template == '${uuid}':
-            return str(uuid.uuid4())[:8]
+        if '${uuid}' in result:
+            result = result.replace('${uuid}', str(uuid.uuid4())[:8])
 
         # ${timestamp} -> 时间戳
-        if template == '${timestamp}':
+        if '${timestamp}' in result:
             import time
-            return int(time.time())
+            result = result.replace('${timestamp}', str(int(time.time())))
 
         # ${random} -> 随机字符串
-        if template == '${random}':
-            return str(uuid.uuid4())[:8]
+        if '${random}' in result:
+            result = result.replace('${random}', str(uuid.uuid4())[:8])
 
         # ${now} -> ISO 格式时间
-        if template == '${now}':
+        if '${now}' in result:
             from datetime import datetime
-            return datetime.now().isoformat()
+            result = result.replace('${now}', datetime.now().isoformat())
 
         # ${date} -> 日期
-        if template == '${date}':
+        if '${date}' in result:
             from datetime import datetime
-            return datetime.now().strftime('%Y-%m-%d')
+            result = result.replace('${date}', datetime.now().strftime('%Y-%m-%d'))
 
-        # ${random_int:min,max} -> 随机整数（替换字符串中的所有匹配项）
+        # ${random_int:min,max} -> 随机整数
         def replace_random_int(match):
             import random
             min_val = int(match.group(1))
             max_val = int(match.group(2))
             return str(random.randint(min_val, max_val))
 
-        resolved = re.sub(r'\$\{random_int:(\d+),(\d+)\}', replace_random_int, template)
-        if resolved != template:
-            return resolved
+        result = re.sub(r'\$\{random_int:(\d+),(\d+)\}', replace_random_int, result)
 
-        return template
+        return result
 
     def _resolve_reference(self, value: str) -> Any:
         """解析引用

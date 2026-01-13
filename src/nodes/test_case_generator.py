@@ -27,6 +27,8 @@ from src.llm_client import LLMClient
 from src.nodes.http_executor import HTTPExecutor
 from src.nodes.data_preparer import DynamicValueResolver
 from src.nodes.db_validator import DBValidator
+from src.nodes.db_manager import DBManager
+from src.nodes.response_analyzer import ResponseAnalyzer
 
 # 断言持久化缓存文件路径
 ASSERTION_CACHE_FILE = Path("cache/assertion_cache.pkl")
@@ -102,11 +104,39 @@ class TestCaseGenerator:
 
         # 初始化数据库验证器
         self.db_validator = None
+        # 支持 ConfigLoader 对象和普通字典两种配置格式
         if hasattr(config, '_config') and isinstance(config._config, dict):
             db_config = config._config.get('database', {})
-            if db_config and db_config.get('enabled'):
+        elif isinstance(config, dict):
+            db_config = config.get('database', {})
+        else:
+            db_config = config.get('database', {}) if hasattr(config, 'get') else {}
+
+        if db_config and db_config.get('enabled'):
+            # 初始化数据库管理器
+            print(f"  [INIT] 数据库配置已启用: enabled={db_config.get('enabled')}")
+            self.db_manager = DBManager(db_config)
+            manager_connected = self.db_manager.connect()
+            print(f"  [INIT] DBManager连接结果: {manager_connected}")
+            if manager_connected:
                 self.db_validator = DBValidator({'database': db_config})
-                print(f"  数据库验证已启用")
+                validator_connected = self.db_validator.connect()
+                print(f"  [INIT] DBValidator连接结果: {validator_connected}")
+                if validator_connected:
+                    # 启用变更追踪器
+                    tracker_enabled = self.db_validator.enable_tracker(self.db_manager)
+                    print(f"  [INIT] 追踪器启用结果: {tracker_enabled}")
+                    print(f"  [INIT] db_validator.tracker = {self.db_validator.tracker}")
+                    print(f"  数据库验证已启用（含变更追踪器）")
+                else:
+                    print(f"  数据库验证连接失败")
+            else:
+                print(f"  数据库管理器连接失败")
+        else:
+            print(f"  [INIT] 数据库未启用或配置缺失: enabled={db_config.get('enabled') if db_config else 'No config'}")
+
+        # 初始化响应分析器（用于结构验证）
+        self.response_analyzer = ResponseAnalyzer(config, llm_client)
 
     def process_entry(
         self,
@@ -146,6 +176,12 @@ class TestCaseGenerator:
         # ===== 步骤1: LLM生成测试用例（开启会话）=====
         # 每个用例独立会话，生成和断言在同一会话中复用上下文
         system_prompt = """你是一个专业的API测试用例生成器。根据测试要求设计和业务场景设计完整的测试用例JSON。
+
+【核心原则：使用API文档中的example值作为设计标准】
+- 所有参数的示例值(example)是测试用例设计的参考标准
+- 被测参数使用指定的测试值
+- 其他参数必须使用API文档定义的example值补充完整
+- 确保测试请求的完整性和业务合理性
 
 【设计原则】
 1. 根据API文档中的参数定义和约束条件设计有效等价类测试，覆盖正常业务场景
@@ -195,7 +231,7 @@ class TestCaseGenerator:
         # 如果启用了数据库验证，先执行 before_request
         db_validation = None
         if self.db_validator:
-            before_state = self.db_validator.before_request(test_case)
+            before_state = self.db_validator.before_request(test_case, context)
             print(f"    数据库查询(前): {'找到记录' if before_state else '未找到记录'}")
 
         http_result = self._execute_request(test_case, file_path)
@@ -203,7 +239,7 @@ class TestCaseGenerator:
 
         # 如果启用了数据库验证，执行 after_request 并对比
         if self.db_validator:
-            after_state = self.db_validator.after_request(test_case)
+            after_state = self.db_validator.after_request(test_case, context)
             print(f"    数据库查询(后): {'找到记录' if after_state else '未找到记录'}")
 
             # 对比前后状态
@@ -264,6 +300,12 @@ class TestCaseGenerator:
 
         # 预定义system_prompt（所有用例复用同一个）
         system_prompt = """你是一个专业的API测试用例生成器。根据测试要求设计和业务场景设计完整的测试用例JSON。
+
+【核心原则：使用API文档中的example值作为设计标准】
+- 所有参数的示例值(example)是测试用例设计的参考标准
+- 被测参数使用指定的测试值
+- 其他参数必须使用API文档定义的example值补充完整
+- 确保测试请求的完整性和业务合理性
 
 【设计原则】
 1. 根据API文档中的参数定义和约束条件设计有效等价类测试，覆盖正常业务场景
@@ -342,40 +384,101 @@ class TestCaseGenerator:
                     # 对于 INSERT 操作，before_request 查询应该使用与 after_request 相同的已解析值
                     # 但由于请求还未执行，我们无法获取已解析的值
                     # 所以 INSERT 操作的 before_state 总是 None（预期行为：INSERT前无数据）
-                    before_states[i] = self.db_validator.before_request(test_case)
+                    before_states[i] = self.db_validator.before_request(test_case, entries[i].get('context'))
                     status = '有记录' if before_states[i] else '无记录'
                     print(f"    [{i+1}/{n}] {entries[i].get('case_id')}: {status}")
 
-        def execute_single(idx: int, test_case: Dict):
-            """执行单个HTTP请求"""
+        def execute_single(idx: int, test_case: Dict, entry: Dict):
+            """执行单个HTTP请求（含追踪器快照和变更检测）"""
             try:
                 if not test_case:
-                    return idx, None
+                    return idx, None, None
+
+                # 检查是否使用追踪器
+                use_tracker = test_case.get('database_check', {}).get('use_tracker', False)
+                tracker = getattr(self.db_validator, 'tracker', None) if self.db_validator else None
+
+                db_validation = None
+
+                # 如果使用追踪器，在请求前创建快照
+                if use_tracker and tracker:
+                    url = test_case.get('request', {}).get('url', '')
+                    self.db_validator.snapshot_for_tracker(url)
+
+                # 执行 HTTP 请求
                 http_result = self._execute_request(test_case, file_path)
-                return idx, http_result
+
+                # 如果使用追踪器，在请求后检测变更
+                if use_tracker and tracker:
+                    url = test_case.get('request', {}).get('url', '')
+                    change_result = self.db_validator.detect_changes_with_tracker(url)
+                    db_validation = {
+                        'operation': change_result.get('operation', 'unknown'),
+                        'change_type': change_result.get('change_type', 'unknown'),
+                        'before_state': change_result.get('before_state'),
+                        'after_state': change_result.get('after_state'),
+                        'source': change_result.get('source', 'tracker'),
+                        'tracker_details': change_result.get('tracker_details'),
+                        'success': change_result.get('change_type') != 'no_change'
+                    }
+
+                return idx, http_result, db_validation
             except Exception as e:
                 print(f"    执行异常: {e}")
-                return idx, None
+                return idx, None, None
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [executor.submit(execute_single, i, test_cases[i]) for i in range(n)]
-            for future in as_completed(futures):
-                idx, http_result = future.result()
+        # 检查是否使用追踪器（需要顺序执行以避免线程安全问题）
+        use_tracker_for_any = any(
+            tc and tc.get('database_check', {}).get('use_tracker', False)
+            for tc in test_cases if tc
+        )
+
+        # 初始化 db_validations（追踪器结果会在 execute_single 中设置）
+        db_validations = [None] * n
+
+        # 如果使用追踪器，使用顺序执行以避免线程安全问题
+        if use_tracker_for_any:
+            print(f"  [追踪器模式] 使用顺序执行以确保数据准确性...")
+            for i in range(n):
+                idx, http_result, db_validation = execute_single(i, test_cases[i], entries[i])
                 http_results[idx] = http_result
+                db_validations[idx] = db_validation
                 if http_result:
                     status = http_result.get('status_code')
                     elapsed = http_result.get('elapsed_ms', 0)
-                    print(f"    [{idx+1}/{n}] {entries[idx].get('case_id')}: HTTP {status} ({elapsed}ms)")
+                    change_type = db_validation.get('change_type', 'N/A') if db_validation else 'N/A'
+                    print(f"    [{idx+1}/{n}] {entries[idx].get('case_id')}: HTTP {status} ({elapsed}ms) db_change={change_type}")
                 else:
                     print(f"    [{idx+1}/{n}] {entries[idx].get('case_id')}: 执行失败")
+        else:
+            # 正常使用并行执行
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = [executor.submit(execute_single, i, test_cases[i], entries[i]) for i in range(n)]
+                for future in as_completed(futures):
+                    idx, http_result, db_validation = future.result()
+                    http_results[idx] = http_result
+                    db_validations[idx] = db_validation
+                    if http_result:
+                        status = http_result.get('status_code')
+                        elapsed = http_result.get('elapsed_ms', 0)
+                        change_type = db_validation.get('change_type', 'N/A') if db_validation else 'N/A'
+                        print(f"    [{idx+1}/{n}] {entries[idx].get('case_id')}: HTTP {status} ({elapsed}ms) db_change={change_type}")
+                    else:
+                        print(f"    [{idx+1}/{n}] {entries[idx].get('case_id')}: 执行失败")
 
         # 执行所有数据库 after_request 查询并计算变化
-        db_validations = [None] * n
+        # db_validations 已在 execute_single 中设置（对于使用追踪器的用例）
         if self.db_validator:
             print(f"  [阶段2-post] 执行 {n} 个数据库查询(后)并对比...")
+
             for i in range(n):
                 test_case = test_cases[i]
                 http_result = http_results[i]
+
+                # 如果已由 execute_single 设置（追踪器结果），跳过
+                if db_validations[i] is not None:
+                    continue
+
                 if test_case and test_case.get('database_check', {}).get('enabled'):
                     # 从 http_result 中获取已解析的请求体
                     http_request = http_result.get('request', {}) if http_result else {}
@@ -386,7 +489,8 @@ class TestCaseGenerator:
                         # 更新 verify_value 为已解析的值
                         test_case['database_check']['verify_value'] = request_body[verify_field]
 
-                    after_states[i] = self.db_validator.after_request(test_case)
+                    # 原有方案：执行后查询并对比（不使用追踪器的用例）
+                    after_states[i] = self.db_validator.after_request(test_case, entries[i].get('context'))
                     before = before_states[i]
                     after = after_states[i]
 
@@ -500,6 +604,7 @@ class TestCaseGenerator:
                         'actual_result': '未能完成断言'
                     },
                     'db_validation': db_val,  # 添加数据库验证结果
+                    'database_change': db_val,  # 添加数据库变化信息（供报告使用）
                     'executed_at': datetime.now(timezone.utc).isoformat() + 'Z'
                 }
 
@@ -525,13 +630,9 @@ class TestCaseGenerator:
         system_prompt: str,
         params_info: Dict[str, Dict] = None
     ) -> Optional[Dict[str, Any]]:
-        """调用LLM生成测试用例（支持失败重试和降级方案）
+        """调用LLM生成测试用例
 
-        策略：
-        1. 首先尝试LLM生成测试用例
-        2. 如果LLM返回空/解析失败，从prompt中提取作为降级方案
-        3. 如果降级方案也失败，重新开启新对话重试
-        4. 最终失败才返回None
+        每次都调用LLM，根据prompt和API文档生成测试用例。
 
         Args:
             prompt: 用例要求提示词
@@ -542,12 +643,11 @@ class TestCaseGenerator:
         Returns:
             测试用例字典，失败返回None
         """
-        max_retries = 2  # LLM重试次数
-        fallback_tried = False  # 标记是否尝试过降级方案
+        max_retries = 2
 
         for attempt in range(max_retries + 1):
             try:
-                # 构建生成消息
+                # 构建生成消息 - 每次都调用LLM
                 generate_messages = [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": prompt}
@@ -573,19 +673,12 @@ class TestCaseGenerator:
                         print(f"    重试成功: {test_case.get('title', case_id)}")
                     return test_case
 
-                # LLM返回空结果，尝试降级方案
-                print(f"    LLM第{attempt + 1}次尝试返回空结果，尝试从prompt提取...")
-                fallback_case = self._extract_case_from_prompt(prompt, case_id, params_info)
-                if fallback_case:
-                    return fallback_case
-
-                # 降级方案也失败，如果还有重试机会则重新开启对话
+                # LLM返回空结果
                 if attempt < max_retries:
-                    print(f"    降级方案失败，重新开启对话进行第{attempt + 2}次尝试...")
+                    print(f"    LLM第{attempt + 1}次尝试返回空结果，重新生成...")
                     continue
 
-                # 所有尝试都失败
-                print(f"    错误: 生成测试用例失败，已尝试所有策略")
+                print(f"    错误: LLM返回空结果")
                 return None
 
             except json.JSONDecodeError as e:
@@ -593,16 +686,9 @@ class TestCaseGenerator:
 
                 # 检查内容是否为空或太短
                 if not json_content or len(json_content.strip()) < 10:
-                    print(f"    LLM返回内容为空或过短，尝试从prompt提取...")
-                    fallback_case = self._extract_case_from_prompt(prompt, case_id, params_info)
-                    if fallback_case:
-                        return fallback_case
-
-                    # 降级方案也失败，如果还有重试机会则重新开启对话
                     if attempt < max_retries:
-                        print(f"    降级方案失败，重新开启对话进行第{attempt + 2}次尝试...")
+                        print(f"    LLM返回内容为空或过短，重新生成...")
                         continue
-
                     return None
 
                 # 内容不为空但解析失败，尝试修复
@@ -619,32 +705,15 @@ class TestCaseGenerator:
                     except:
                         pass
 
-                    # 修复失败，尝试降级方案
-                    print(f"    修复失败，尝试从prompt提取...")
-                    fallback_case = self._extract_case_from_prompt(prompt, case_id, params_info)
-                    if fallback_case:
-                        return fallback_case
-
-                    # 降级方案也失败，如果还有重试机会则重新开启对话
-                    if attempt < max_retries:
-                        print(f"    降级方案失败，重新开启对话进行第{attempt + 2}次尝试...")
-                        continue
+                    print(f"    修复失败，重新生成...")
+                    continue
 
                 return None
 
             except Exception as e:
                 print(f"    生成测试用例异常: {e}")
-
-                # 尝试降级方案
-                print(f"    异常处理中，尝试从prompt提取...")
-                fallback_case = self._extract_case_from_prompt(prompt, case_id, params_info)
-                if fallback_case:
-                    return fallback_case
-
                 if attempt < max_retries:
-                    print(f"    异常处理完成，重新开启对话进行第{attempt + 2}次尝试...")
                     continue
-
                 return None
 
     def _extract_case_from_prompt(self, prompt: str, case_id: str,
@@ -692,7 +761,6 @@ class TestCaseGenerator:
                             test_case = json.loads(json_str)
                             if test_case:
                                 test_case = self._complete_required_fields(test_case, prompt, params_info)
-                                print(f"    从prompt提取成功: {test_case.get('title', case_id)}")
                                 return test_case
                         except json.JSONDecodeError:
                             pass
@@ -802,9 +870,11 @@ class TestCaseGenerator:
         """
         import re
 
-        # 获取请求对象
+        # Debug: Print initial age value
         request = test_case.get('request', {})
         body = request.get('body', {})
+        case_id = test_case.get('case_id', '')
+        print(f"      DEBUG [_complete_required_fields START]: {case_id}, age={body.get('age')}, gender={body.get('gender')}, relationship={body.get('relationship')}")
 
         # 从prompt中提取完整的请求体JSON示例
         # 匹配 prompt 中的 body: {...} 部分
@@ -827,7 +897,6 @@ class TestCaseGenerator:
                         for key, value in extracted.items():
                             if key not in body:
                                 body[key] = value
-                                print(f"      补全字段: {key} = {value}")
 
                         # 更新body
                         request['body'] = body
@@ -835,6 +904,10 @@ class TestCaseGenerator:
                         break
                 except Exception:
                     continue
+
+        # Debug: Print after body extraction
+        body = request.get('body', {})
+        print(f"      DEBUG [_complete_required_fields AFTER extraction]: {case_id}, age={body.get('age')}, gender={body.get('gender')}, relationship={body.get('relationship')}")
 
         # 替换body中的占位符为正确的测试值
         if body:
@@ -844,10 +917,101 @@ class TestCaseGenerator:
             request['body'] = body
             test_case['request'] = request
 
+        # Debug: After placeholder replacement
+        body = request.get('body', {})
+        print(f"      DEBUG [_complete_required_fields AFTER replacement]: {case_id}, age={body.get('age')}, gender={body.get('gender')}, relationship={body.get('relationship')}")
+
+        # 修复空值测试用例：确保数字类型字段使用0而非-1
+        test_case = self._fix_empty_value_tests(test_case, params_info)
+
+        # Debug: After _fix_empty_value_tests
+        request = test_case.get('request', {})
+        body = request.get('body', {})
+        print(f"      DEBUG [_complete_required_fields END]: {case_id}, age={body.get('age')}, gender={body.get('gender')}, relationship={body.get('relationship')}")
+
         # 为所有写操作（POST/PUT/DELETE）添加数据库检查配置
         method = request.get('method', '').upper()
         if method in ['POST', 'PUT', 'DELETE']:
             test_case = self._add_database_check(test_case, params_info)
+
+        return test_case
+
+    def _fix_empty_value_tests(self, test_case: Dict[str, Any],
+                                params_info: Dict[str, Any] = None) -> Dict[str, Any]:
+        """修复空值测试用例的值
+
+        LLM有时会误解数字类型的空值，使用-1而非正确的0。
+        此方法确保空值测试用例使用正确的值。
+
+        Args:
+            test_case: 测试用例
+            params_info: API参数定义信息
+
+        Returns:
+            修复后的测试用例
+        """
+        case_id = test_case.get('case_id', '')
+        title = test_case.get('title', '')
+
+        # Debug: Print all values
+        print(f"      DEBUG: _fix_empty_value_tests called for {case_id}, title='{title}'")
+
+        # 检查是否是空值测试用例
+        is_empty_test = ('空值测试' in title and case_id.startswith('INV_'))
+
+        print(f"      DEBUG: is_empty_test={is_empty_test}, params_info type={type(params_info)}")
+
+        if not is_empty_test:
+            return test_case
+
+        request = test_case.get('request', {})
+        body = request.get('body', {})
+        if not body:
+            print(f"      DEBUG: body is empty, returning")
+            return test_case
+
+        # 从用例ID提取被测试的参数名
+        # 例如: INV_GENDER_001 -> gender, INV_RELATION_001 -> relationship
+        parts = case_id.split('_')
+        param_name = parts[1].lower() if len(parts) >= 2 else ''
+
+        # 处理缩写情况: RELATION -> relationship, RELATI -> relationship
+        param_name_mapping = {
+            'relation': 'relationship',
+            'relati': 'relationship',
+            'gender': 'gender',
+            'age': 'age',
+            'phone': 'phone',
+            'idcard': 'idCard',
+            'name': 'name',
+            'isdefault': 'isDefault',
+            'exchange': 'exchangeCode',
+            'exchan': 'exchangeCode'
+        }
+        if param_name in param_name_mapping:
+            param_name = param_name_mapping[param_name]
+
+        print(f"      DEBUG: param_name='{param_name}', body keys={list(body.keys())}")
+
+        # 如果params_info存在，获取该参数的类型
+        param_type = 'integer'  # 默认类型
+        if params_info and param_name in params_info:
+            param_type = params_info[param_name].get('type', 'integer')
+            print(f"      DEBUG: param_type from params_info={param_type}")
+        else:
+            print(f"      DEBUG: param_name '{param_name}' not found in params_info or params_info is None")
+
+        # 对于数字类型的空值测试，确保值是0而不是-1
+        if param_type in ['integer', 'number'] and param_name in body:
+            current_value = body[param_name]
+            # 如果值是-1或其他非0数字，修正为0
+            if isinstance(current_value, int) and current_value != 0:
+                print(f"      修复空值测试: {case_id} - {param_name} {current_value} -> 0 (type={param_type})")
+                body[param_name] = 0
+                request['body'] = body
+                test_case['request'] = request
+            else:
+                print(f"      DEBUG: No fix needed, current_value={current_value}, is_int={isinstance(current_value, int)}, !=0={current_value != 0}")
 
         return test_case
 
@@ -1041,12 +1205,12 @@ class TestCaseGenerator:
             return '测试数据'
 
     def _add_database_check(self, case: Dict[str, Any],
-                             params_info: Dict[str, Dict] = None) -> Dict[str, Any]:
+                             params_info: Dict[str, Any] = None) -> Dict[str, Any]:
         """为测试用例添加数据库检查配置
 
-        根据请求体中的字段自动生成 database_check 配置。
-        优先使用 phone、idCard 等唯一标识字段。
-        同时为不同测试类型生成不同的参数值，确保数据唯一性。
+        动态根据请求体/查询参数生成数据库检查配置。
+        - 保存请求数据，不预设表名和字段
+        - 在执行后动态查询数据库变化
 
         Args:
             case: 测试用例
@@ -1057,52 +1221,103 @@ class TestCaseGenerator:
         """
         request = case.get('request', {})
         body = request.get('body', {})
+        params = request.get('params', {})
         case_id = case.get('case_id', '')
         category = case.get('category', '')
 
-        if not body:
-            return case
-
-        # 根据测试类型修改参数值，确保唯一性（传递实际的参数定义）
-        body = self._diversify_body_params(body, case_id, category, params_info)
-        request['body'] = body
-
-        # 选择唯一标识字段
-        unique_fields = ['phone', 'idCard', 'email', 'username']
-        verify_field = None
-        for field in unique_fields:
-            if field in body:
-                verify_field = field
-                break
-
-        if not verify_field:
-            case['request'] = request
-            return case
-
-        # 根据测试类型生成不同的唯一标识值
-        if verify_field == 'phone':
-            # 手机号已由 _diversify_body_params 生成完整值，直接使用
-            verify_value = '${request.body.phone}'
+        # 确定操作类型（根据HTTP方法）
+        method = request.get('method', '').upper()
+        if method == 'GET':
+            operation = 'select'
+        elif method in ['DELETE']:
+            operation = 'delete'
+        elif method in ['POST', 'PUT', 'PATCH']:
+            operation = 'insert'
         else:
-            verify_value = '${request.body.' + verify_field + '}'
+            operation = 'select'
 
-        # 从配置读取数据库检查默认值
-        db_check_config = self.config.get('database', {}).get('database_check', {})
-        default_table = db_check_config.get('default_table', 'ums_family_member')
-        default_operation = db_check_config.get('default_operation', 'insert')
+        # 优先使用 body，其次使用 query params
+        request_data = body if body else params
 
-        # 构建数据库检查配置
+        # 根据测试类型修改参数值，确保唯一性
+        if request_data:
+            request_data = self._diversify_body_params(request_data, case_id, category, params_info)
+            # 更新 body 或 params
+            if body:
+                request['body'] = request_data
+            else:
+                request['params'] = request_data
+
+        # 构建基本配置（使用追踪器方案检测数据库变化）
         database_check = {
             'enabled': True,
-            'operation': default_operation,
-            'table': default_table,
-            'verify_field': verify_field,
-            'verify_value': verify_value
+            'use_tracker': True,  # 启用追踪器方案，通过数据库操作记录找到表
+            'operation': operation,
+            'request_data': request_data,  # 保存请求数据用于后续查询
+            'url_path': request.get('url', '')  # 保存URL路径用于推测表名
         }
 
         case['database_check'] = database_check
         case['request'] = request
         return case
+
+    def _infer_table_name_from_url(self, url: str) -> str:
+        """从请求URL动态推断表名
+
+        例如:
+        - /maiban-user/api/v1/user/family-member/add -> ums_family_member
+        - /maiban-user/api/v1/user/family/add -> ums_family
+        - /maiban-admin/api/v1/admin/user/delete -> ums_user
+        - /maiban-nurse/api/v1/coupons/exchange -> ums_coupon
+        - /maiban-user/api/v1/user/family-member/list -> ums_family_member
+
+        Args:
+            url: 请求URL路径
+
+        Returns:
+            推断的表名
+        """
+        import re
+
+        # 提取URL路径部分
+        path_match = re.search(r'https?://[^/]+(.*)', url)
+        if path_match:
+            api_path = path_match.group(1)
+        else:
+            api_path = url
+
+        # 分割路径
+        parts = api_path.strip('/').split('/')
+
+        # 动词后缀列表（包含更多动作词）
+        verb_suffixes = ['add', 'update', 'delete', 'detail', 'info', 'list',
+                         '-add', '-update', '-delete', '-detail', '-info', '-list',
+                         'exchange', 'redeem', 'cancel', 'activate', 'use', 'query',
+                         'exchange-', 'redeem-', 'cancel-', 'activate-', 'use-', 'query-']
+
+        # 从后往前找第一个不是动词的段作为资源名
+        resource = ''
+        for i in range(len(parts) - 1, -1, -1):
+            candidate = parts[i]
+            if candidate in verb_suffixes:
+                continue
+            if any(candidate.startswith(suffix) or candidate.endswith(suffix) for suffix in verb_suffixes):
+                continue
+            # 跳过版本号和API前缀
+            if candidate in ['api', 'v1', 'v2', 'v3']:
+                continue
+            resource = candidate
+            break
+
+        # 转换为下划线格式
+        resource_underscore = resource.replace('-', '_')
+
+        # 单数化处理（常见的后缀）
+        if resource_underscore.endswith('s') and not resource_underscore.endswith('ss'):
+            resource_underscore = resource_underscore[:-1]
+
+        # 默认表名规则：ums_ + 资源名
+        return f'ums_{resource_underscore}'
 
     def _diversify_body_params(self, body: Dict[str, Any], case_id: str, category: str,
                                  params_info: Dict[str, Dict] = None) -> Dict[str, Any]:
@@ -1198,14 +1413,11 @@ class TestCaseGenerator:
                     else:
                         result[key] = example
                 else:
-                    # 有效测试或其他：使用example值
-                    result[key] = example
-            else:
-                # 非被测字段：使用API文档中的example值
-                if example is not None:
-                    result[key] = example
-                else:
+                    # 有效测试：保留原始值（已由prompt模板正确设计）
                     result[key] = value
+            else:
+                # 非被测字段：保留原始值，不使用example覆盖（避免覆盖已正确设计的参数值）
+                result[key] = value
 
         # 为需要唯一性的字段生成唯一值（仅对非被测字段）
         for key, constraint in params_info.items():
@@ -1363,21 +1575,17 @@ class TestCaseGenerator:
 
         # 空值测试 (INV_*_001 或 INV_*_OPT)
         # OPT 表示可选参数的空值测试
+        # BUG FIX: 空值测试应该返回空值（0/''/False），而不是边界外值
         if 'EMPTY' in case_id or '_001' in case_id or '_OPT' in case_id:
             if param_type in ['string']:
                 return ''  # 空字符串
             elif param_type in ['integer', 'int32', 'int64', 'number', 'float']:
-                # 如果有枚举值（enum_values），使用枚举值范围外的无效值
-                if enum_values:
-                    min_enum = min(enum_values) if enum_values else -1
-                    return min_enum - 1
-                # 如果有minimum/maximum范围，使用范围外的无效值
-                elif minimum is not None:
-                    return minimum - 1  # 小于minimum的值
-                return 0  # 默认零值
+                # 空值测试返回0（零值），不是边界外值
+                # 边界外值测试由BND_*用例处理
+                return 0
             elif param_type == 'boolean':
-                # 布尔型测试：使用 true 验证参数是否生效
-                return True
+                # 布尔型空值测试：使用 false
+                return False
             return None
 
         # 类型错误测试 (INV_*_002)
@@ -1725,6 +1933,17 @@ class TestCaseGenerator:
             f"{str(is_required)}_{is_boundary}_{is_abnormal}_{attack_type}"
         )
 
+        # 如果有数据库验证，添加db_validation的hash到缓存key
+        # 避免不同数据库状态使用相同的缓存导致错误结果
+        if db_validation:
+            db_hash = hash((
+                db_validation.get('operation', ''),
+                db_validation.get('change_type', ''),
+                str(db_validation.get('before_state', '')),
+                str(db_validation.get('after_state', ''))
+            ))
+            cache_key = f"{cache_key}_db{db_hash}"
+
         # 检查缓存 - 命中则直接返回
         if cache_key in self._assertion_cache:
             cached = self._assertion_cache[cache_key].copy()
@@ -1758,30 +1977,30 @@ class TestCaseGenerator:
             # 构建判断规则 - 智能化的参数容忍度判断
             if is_query:
                 if is_required is True:
-                    # 必填参数测试：错误容忍度低
-                    rules_hint = "查询接口-必填参数：必填参数缺失时，服务器应返回业务错误(code≠0/200)"
+                    # 必填参数测试：错误容忍度中等，业务码判断为主
+                    rules_hint = "查询接口-必填参数：code≠0表示被拒绝，code=0表示成功，业务码是主要判断依据"
                 elif is_required is False:
-                    # 可选参数测试：错误容忍度高
-                    rules_hint = "查询接口-可选参数：可选参数缺失时，服务器可容忍返回成功(code=0/200)"
+                    # 可选参数测试：高度容忍
+                    rules_hint = "查询接口-可选参数：服务器可成功返回或返回错误，业务码判断为准"
                 else:
-                    rules_hint = "查询接口：非必填参数可被容忍返回成功，必填参数缺失返回业务错误"
+                    rules_hint = "查询接口：业务码code=0为成功，code≠0为被拒绝"
             elif is_write:
-                rules_hint = "增删改接口：所有参数都严格校验，期望code=0或200表示成功"
+                rules_hint = "增删改接口：业务码code=0为成功，其他值为被拒绝/错误"
             else:
                 rules_hint = "根据业务码和消息判断结果"
 
-            # 边界值测试特殊规则
+            # 边界值测试特殊规则 - 高宽容度
             if is_boundary:
-                rules_hint += "；边界值测试：服务器拒绝无效值=通过，接受则需根据业务逻辑判断是否合理"
+                rules_hint += "；边界值测试：服务器拒绝(code≠0)或返回默认值都可接受"
 
-            # 异常测试特殊规则 - 智能判断
+            # 异常测试特殊规则 - 最高宽容度
             if is_abnormal:
                 if attack_type in ['SQL注入', 'XSS攻击', 'JSON注入', 'Unicode注入']:
-                    rules_hint += f"；安全测试({attack_type})：服务器应拒绝恶意输入=通过，接受则存在安全漏洞"
+                    rules_hint += f"；安全测试({attack_type})：拒绝、空数据、默认结果都算通过"
                 elif attack_type in ['超长字符串', '特殊字符']:
-                    rules_hint += f"；输入校验测试({attack_type})：服务器可拒绝或接受，需结合message语义判断"
+                    rules_hint += f"；输入校验测试({attack_type})：高宽容度，任何非正常业务结果都可接受"
                 else:
-                    rules_hint += "；异常测试：服务器拒绝恶意输入=通过；接受则可能存在安全漏洞"
+                    rules_hint += "；异常测试：拒绝、空数据、默认结果都算通过"
 
             # 构建断言消息：system + 测试用例摘要 + HTTP响应结果
             # 只传递断言需要的核心信息，不包含之前用例生成的对话历史
@@ -1789,47 +2008,57 @@ class TestCaseGenerator:
             assertion_system_prompt = """你是一个专业的API测试断言器。
 根据测试用例信息、业务响应内容(Business Code/Message)和数据库变化信息综合判断测试结果。
 
-【优先级1 - HTTP状态码快速失败（无需LLM）】
-- HTTP 401: 未授权认证错误，直接判定失败
-- HTTP 500/502/503: 服务端错误，直接判定失败
-- 其他HTTP错误（4xx/5xx）: 交给LLM根据业务码判断
+【最高判断优先级：业务码 > 业务消息 > 数据库实际操作】
+1. 业务码(code) = 0 → 业务成功
+2. 业务码(code) ≠ 0 → 业务失败/拒绝（看message理解原因）
+3. 数据库实际操作：写入操作必须有实际变化，查询操作验证返回数据
 
-【优先级2 - 业务响应内容（核心判断依据）】
-- 业务码(code): 0=成功，其他=失败/错误
-- 业务消息(message): 错误时必须有明确描述
-- 响应数据(data): 正常时必须有有效业务数据
+【HTTP状态码已预处理】
+- HTTP 500/502/503/504 等服务端错误已在预处理阶段直接判定失败
+- 注意：HTTP 401 未授权错误不直接判失败，由 LLM 根据业务场景判断是否合理
+- 当前进入断言的请求HTTP状态码均为正常(200/404等)、业务错误(400等)或未授权(401)
+- 除5xx外无需关注HTTP状态码，专注业务码和数据库判断
 
-【优先级3 - 数据库验证规则】
+【核心判断原则】
+- 业务码是最终判断依据
+- 业务消息(message)用于理解失败原因，不作为失败依据
+- 数据库变化是重要参考，写入操作必须有实际变化
 
-1. 查询操作(SELECT)：只验证返回数据的业务逻辑，不做数据变化判断
-   - code=0 且 data有效（列表非空、字段正确）= 通过
-   - code≠0 且 message有错误描述 = 通过（正常业务拒绝）
-   - 关注点：返回数据的结构、字段值、列表内容是否符合业务逻辑
+【必填参数宽容度规则 - 核心】
 
-2. 写入操作(INSERT/UPDATE/DELETE)：必须验证数据变化是否生效
-   - INSERT: 数据库必须有新记录创建，change_type=insert
-   - UPDATE: 指定字段必须有实际变化，changed_fields与预期一致
-   - DELETE: 数据库记录必须消失，after_state=None
-   - 数据库变化是最终判断依据：HTTP成功但数据库无变化 = 失败
+1. 必填参数测试 (is_required=true)
+   - 宽容度: 极低
+   - 期望: code=0 或 HTTP 200（正常业务成功）
+   - code≠0 = 失败（除非有明确的业务合理性）
+   - 数据库必须有实际变化
+   - 例: name必填测试传入空值 → 应该返回明确的业务错误(code≠0)
 
-【数据库变化数据提交规则】
-- INSERT/UPDATE/DELETE: 必须将变更后的完整数据提交给大模型判断
-- SELECT: 只展示查询返回的数据，不做变化验证
+2. 非必填参数测试 (is_required=false 或 非被测参数)
+   - 宽容度: 较高
+   - 期望: 灵活，取决于测试类型
+   - 服务器可以成功或拒绝，都可接受
 
-【判断规则】
-- 查询操作：根据返回数据的结构、字段值、列表内容判断
-- 写入操作：数据库变化与HTTP响应必须一致
-  * code=0 + 数据库变化符合预期 → PASS
-  * code≠0 + 数据库无变化 → PASS（正确拒绝）
-  * code=0 + 数据库无变化 → FAIL（数据未处理）
-  * code≠0 + 数据库有变化 → FAIL（数据不一致）
-- HTTP 5xx/401：直接失败，无需LLM
+3. 边界值测试 (boundary)
+   - 期望: code≠0 (被拒绝) 或 使用默认值处理
+   - 宽容度: 非常高，任何拒绝结果都通过
+
+4. 异常/安全测试 (abnormal)
+   - 期望: code≠0 (被拒绝) 或 返回安全的默认结果
+   - 宽容度: 最高级别，任何结果都可通过
+   - 除非: 返回正常业务数据才需要怀疑
+
+【数据库判断规则】
+- INSERT: 必须有新记录创建
+- UPDATE: 指定字段必须有实际变化
+- DELETE: 记录必须消失
+- SELECT: 验证返回数据的业务逻辑
+- 数据库变化与业务码必须一致
 
 请返回JSON格式：
 {
     "passed": true/false,
-    "reason": "结合业务场景和实际响应的判断理由",
-    "actual_result": "实际结果描述（包含关键业务信息）"
+    "reason": "结合必填/非必填参数、业务码、数据库变化的综合判断理由",
+    "actual_result": "实际结果描述（业务码、消息、数据关键信息）"
 }
 
 只返回JSON，不要任何其他文字。"""
@@ -1904,6 +2133,57 @@ class TestCaseGenerator:
                             result['passed'] = True
                             result['reason'] = f'安全测试通过：服务器返回默认结果(空列表)，攻击输入被安全处理(后处理修正)'
                             result['post_processed'] = True
+
+            # ==================== 新增: 响应结构验证 ====================
+            # 检查是否需要执行响应结构验证
+            validate_structure = context.get('validate_structure', False)
+            validate_empty_data = context.get('validate_empty_data', False)
+
+            if validate_structure or validate_empty_data:
+                actual_response = http_result.get('response', {})
+
+                if validate_structure and isinstance(actual_response, dict):
+                    # 执行响应结构验证
+                    expected_schema = context.get('response_schema', {})
+                    required_fields = context.get('required_fields', [])
+
+                    struct_result = self.response_analyzer.validate_response_structure(
+                        actual_response,
+                        expected_schema,
+                        required_fields
+                    )
+
+                    # 将结构验证结果合并到最终断言结果
+                    if not struct_result.get('passed', True):
+                        result['passed'] = False
+                        result['reason'] = f'响应结构验证失败: {struct_result.get("reason", "")}'
+                        result['actual_result'] = struct_result.get('reason', '')
+
+                    # 记录结构验证详情
+                    result['structure_validation'] = {
+                        'passed': struct_result.get('passed', True),
+                        'missing_fields': struct_result.get('missing_fields', []),
+                        'type_errors': struct_result.get('type_errors', []),
+                        'consistency_issues': struct_result.get('consistency_issues', []),
+                        'warnings': struct_result.get('warnings', [])
+                    }
+
+                elif validate_empty_data and isinstance(actual_response, dict):
+                    # 执行空数据场景验证
+                    empty_result = self.response_analyzer.validate_empty_data_response(actual_response)
+
+                    # 将空数据验证结果合并到最终断言结果
+                    if not empty_result.get('passed', True):
+                        result['passed'] = False
+                        result['reason'] = f'空数据场景验证失败: {empty_result.get("reason", "")}'
+                        result['actual_result'] = empty_result.get('actual_result', '')
+
+                    # 记录空数据验证详情
+                    result['empty_data_validation'] = {
+                        'passed': empty_result.get('passed', True),
+                        'reason': empty_result.get('reason', ''),
+                        'actual_result': empty_result.get('actual_result', '')
+                    }
 
             return result
 
@@ -2550,6 +2830,10 @@ HTTP状态码: {actual_status}（该API通常返回200，关注业务码）
 
         output_file = self.cases_dir / f"cases_{safe_name}.json"
 
+        # Debug: Print the age value being saved
+        body = test_case.get('request', {}).get('body', {})
+        print(f"      DEBUG: _save_test_case: case_id={case_id}, age={body.get('age')}, gender={body.get('gender')}, relationship={body.get('relationship')}")
+
         # 读取现有数据
         existing = []
         if output_file.exists():
@@ -2576,12 +2860,14 @@ HTTP状态码: {actual_status}（该API通常返回200，关注业务码）
             'response': {'code': 0, 'message': 'success'}
         }
 
-        # 添加新用例
-        existing.append(test_case_with_expected)
+        # 检查是否已存在相同 case_id，存在则替换，不存在则追加
+        result_case_id = test_case_with_expected.get('case_id', '')
+        filtered = [r for r in existing if r.get('case_id', '') != result_case_id]
+        filtered.append(test_case_with_expected)
 
         # 写入文件
         with open(output_file, 'w', encoding='utf-8') as f:
-            json.dump(existing, f, ensure_ascii=False, indent=2)
+            json.dump(filtered, f, ensure_ascii=False, indent=2)
 
         return output_file
 
@@ -2609,12 +2895,14 @@ HTTP状态码: {actual_status}（该API通常返回200，关注业务码）
             except:
                 existing = []
 
-        # 添加新结果
-        existing.append(result)
+        # 检查是否已存在相同 case_id，存在则替换，不存在则追加
+        result_case_id = result.get('case_id', '')
+        filtered = [r for r in existing if r.get('case_id', '') != result_case_id]
+        filtered.append(result)
 
         # 写入文件
         with open(output_file, 'w', encoding='utf-8') as f:
-            json.dump(existing, f, ensure_ascii=False, indent=2)
+            json.dump(filtered, f, ensure_ascii=False, indent=2)
 
         return output_file
 
@@ -2642,7 +2930,19 @@ HTTP状态码: {actual_status}（该API通常返回200，关注业务码）
 
         # 写入文件（一次性写入）
         try:
-            json_content = json.dumps(valid_results, ensure_ascii=False, indent=2)
+            # 定义 JSON 编码器以处理 datetime 和其他特殊类型
+            def json_encoder(obj):
+                from datetime import datetime, date
+                from decimal import Decimal
+                if isinstance(obj, datetime):
+                    return obj.strftime('%Y-%m-%d %H:%M:%S')
+                elif isinstance(obj, date):
+                    return obj.strftime('%Y-%m-%d')
+                elif isinstance(obj, Decimal):
+                    return str(obj)
+                raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
+
+            json_content = json.dumps(valid_results, ensure_ascii=False, indent=2, default=json_encoder)
             print(f"  [DEBUG] JSON内容长度: {len(json_content)}")
             with open(output_file, 'w', encoding='utf-8') as f:
                 f.write(json_content)

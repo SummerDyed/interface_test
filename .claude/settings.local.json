@@ -25,7 +25,12 @@
       "Bash(python -c:*)",
       "Bash(git commit:*)",
       "Bash(git stash)",
-      "Bash(git stash:*)"
+      "Bash(git stash:*)",
+      "Bash(powershell -command:*)",
+      "Bash(cmd:*)",
+      "Bash(grep:*)",
+      "Bash(curl:*)",
+      "Bash(echo:*)"
     ]
   }
 }

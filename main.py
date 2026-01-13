@@ -290,26 +290,15 @@ def execute_from_cleaned_data(cleaned_data, config, llm_client, source_file: str
 
     all_results = []
 
-    # 并行处理用例要求（保持顺序）
-    print(f"  开始并行执行 {len(test_prompt_entries)} 个测试...")
-    results = generator.process_entries_parallel(test_prompt_entries, safe_name, interface, source_file)
-
-    for i, result in enumerate(results, 1):
+    # 逐条处理用例要求（每个接口一个LLM会话，生成→执行→断言在同一会话中）
+    print(f"  开始逐条执行 {len(test_prompt_entries)} 个测试...")
+    for i, entry in enumerate(test_prompt_entries, 1):
+        print(f"\n  [{i}/{len(test_prompt_entries)}] 处理用例...")
+        result = generator.process_entry(entry, safe_name, interface, source_file)
         if result:
             all_results.append(result)
-
-            # 记录测试结果统计
-            passed = result.get('assertion', {}).get('passed', False)
-            logger.log_test_result(
-                test_file=f"results_{safe_name}.json",
-                total=1,
-                passed=1 if passed else 0,
-                failed=0 if passed else 1,
-                pass_rate=1.0 if passed else 0.0
-            )
         else:
-            # 生成失败的结果
-            entry = test_prompt_entries[i - 1]
+            # 生成失败，加入失败标记
             failed_result = {
                 'case_id': entry.get('case_id', f'FAILED_{i}'),
                 'title': entry.get('title', '未知'),
@@ -330,6 +319,20 @@ def execute_from_cleaned_data(cleaned_data, config, llm_client, source_file: str
                 'executed_at': datetime.now(timezone.utc).isoformat() + 'Z'
             }
             all_results.append(failed_result)
+            print(f"    [FAIL] 用例生成失败: {entry.get('case_id')}")
+
+    # 重试生成失败的用例（最多1次重试）
+    retry_count = 0
+    for i, entry in enumerate(test_prompt_entries):
+        if all_results[i].get('assertion', {}).get('reason') == '测试用例生成失败':
+            retry_count += 1
+            print(f"\n  [重试 {retry_count}] 重新生成: {entry.get('case_id')}")
+            retry_result = generator.process_entry(entry, safe_name, interface, source_file)
+            if retry_result:
+                all_results[i] = retry_result
+                print(f"    [OK] 重试成功: {retry_result.get('title', 'unknown')}")
+            else:
+                print(f"    [FAIL] 重试仍然失败")
 
     # 打印统计
     total = len(all_results)

@@ -17,23 +17,23 @@ test_server:
   services:
     maiban-user:
       url: http://120.79.173.8:8201/maiban-user
-      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiVGY0clJSd2NsbzVZOElqMlVobldEVmk3RjNEaHNtcjQifQ.JiWaliZ0Y0Czk1nosTJoYcncdpDjMP7Lq3RSvJSvA28
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiZjJlaFFxTmZ5THd0R1JWUDMwRU9Md2lxSnRNRkZ5WFIifQ.ZwS7NHfFoBWlPCTY6uAaW0743V2fzNmpEFbsnQQFpOg
     maiban-nurse:
       url: http://120.79.173.8:8201/maiban-nurse
-      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiS1g4S2NTUVhkVE9QeXF3Vk5MS3R3RWxLVWhPUFZpQUMifQ.Dq1eW6xZb7RSU2qtkh_-4fk4XSpeUTprQTSY3KdqgRs
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiMzlpbG1VTlpSUFBMVUpUckpvckVuWmxFNWEwOWJYRUkifQ.UZeSPafCnxwaysd5kwNwuDlSwgVrsl_VpO_qthxYZbM
     maiban-auth:
       url: http://120.79.173.8:8201/maiban-auth
       token: ${MAIBAN_AUTH_TOKEN}
     maiban-admin:
       url: http://120.79.173.8:8201/maiban-admin
-      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjMsInJuU3RyIjoiVzRsVXhVcGdyd09qWENPZHlLbDdjRVN6S2htYllmM2MifQ.809I-wFbGnamsMjkp8tFzKqKzylrZL0imooLeH6hoFc
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjMsInJuU3RyIjoia3JCWFR2d3UwblFINm9HZkNMQ0Y4U0lUbGtkNFNkZDQifQ.spb7Dvy362XjpkfebJ5fLtohj5xjXONdUwm24cCEmlQ
   directory_mapping:
     user: maiban-user
     nurse: maiban-nurse
     auth: maiban-auth
     admin: maiban-admin
 database:
-  enabled: true
+  enabled: true  # 启用数据库验证和变更追踪
   type: mysql
   host: rm-wz914ih2qive44789oo.mysql.rds.aliyuncs.com
   port: 3306
@@ -47,15 +47,9 @@ database:
   pool_min: 2
   pool_max_cached: 5
   # 数据库验证默认配置
+  # 注意：表名和操作类型现在由系统根据API路径动态推断
   database_check:
-    default_table: ums_family_member
     default_operation: insert
-    # 表名映射：根据API路径推断表名
-    table_mapping:
-      family: ums_family
-      member: ums_family_member
-      user: ums_member
-      admin: ums_admin
 
 # 执行配置
 execution:

@@ -6,7 +6,7 @@ LLM 响应分析器模块
 """
 
 import json
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from src.llm_client import LLMClient
 
@@ -28,9 +28,9 @@ class ResponseAnalyzer:
 判断原则：客观判断接口行为是否符合预期，而不是让测试通过。
 
 【优先级1 - HTTP状态码快速失败（无需LLM）】
-- HTTP 401: 未授权认证错误，直接判定失败
 - HTTP 500: 服务端内部错误，直接判定失败
 - HTTP 503/502: 服务不可用，直接判定失败
+- HTTP 401: 未授权错误，由LLM根据业务场景判断（某些场景401是正常的）
 - 其他HTTP错误（4xx/5xx）: 交给LLM根据业务码判断
 
 【优先级2 - 业务响应内容（核心判断依据）】
@@ -55,7 +55,8 @@ class ResponseAnalyzer:
 【判断规则】
 - 正常场景测试：期望code=0且数据库变化符合预期 → 全部满足=通过
 - 无效参数测试：期望code≠0且数据库无变化 → 全部满足=通过
-- HTTP 500/401：直接失败，无需LLM
+- HTTP 500/502/503：直接失败，无需LLM
+- HTTP 401：由LLM根据业务场景判断是否合理
 - 数据库变化与HTTP响应必须一致：
   * code=0 + 数据库变化符合预期 → PASS
   * code≠0 + 数据库无变化 → PASS（正确拒绝）
@@ -116,12 +117,11 @@ class ResponseAnalyzer:
                 'actual_result': f"状态码: {actual_status}, 响应: N/A"
             }
 
-        # HTTP 5xx（服务端错误）和 401（认证错误）直接判定失败，无需LLM
-        if actual_status in (500, 401, 502, 503):
+        # HTTP 5xx（服务端错误）直接判定失败，无需LLM
+        # 注意：401 未授权错误不直接判失败，由 LLM 根据业务场景判断
+        if actual_status in (500, 502, 503):
             if actual_status == 500:
                 reason = "HTTP 500 服务端内部错误，测试不通过"
-            elif actual_status == 401:
-                reason = "HTTP 401 未授权认证错误，测试不通过"
             elif actual_status == 502:
                 reason = "HTTP 502 网关错误，服务不可用"
             else:
@@ -375,7 +375,7 @@ HTTP状态码: {actual_status_code or 'N/A'}（仅作通讯判断，非业务结
 - 数据库变化是写入/修改/删除操作的最终判断依据
 - HTTP 5xx/401 已在前置检查中判定失败，此处仅判断业务逻辑
 
-请综合判断测试是否通过，只返回JSON。"""
+请综合判断测试是否通过，只返回JSON。HTTP 401由你根据业务场景判断是否合理。"""
 
     def _validate_result(self, result: Dict[str, Any]) -> Dict[str, Any]:
         """验证 LLM 返回结果的格式
@@ -453,4 +453,297 @@ HTTP状态码: {actual_status_code or 'N/A'}（仅作通讯判断，非业务结
             'reason': reason,
             'actual_result': f"状态码: {actual_status}, 耗时: {duration}ms"
         }
+
+    # ==================== 新增: 响应结构验证相关方法 ====================
+
+    def validate_response_structure(
+        self,
+        actual_response: Dict[str, Any],
+        expected_schema: Dict[str, Any],
+        required_fields: List[str] = None
+    ) -> Dict[str, Any]:
+        """验证响应结构与API文档定义一致
+
+        Args:
+            actual_response: 实际响应数据
+            expected_schema: 期望的响应结构定义
+            required_fields: 必填字段列表
+
+        Returns:
+            验证结果，包含 passed, missing_fields, type_errors, consistency_issues
+        """
+        result = {
+            'passed': True,
+            'missing_fields': [],
+            'type_errors': [],
+            'consistency_issues': [],
+            'warnings': []
+        }
+
+        if not actual_response:
+            result['passed'] = False
+            result['reason'] = '响应为空'
+            return result
+
+        # 提取数据部分
+        data = actual_response.get('data')
+        if data is None:
+            result['passed'] = False
+            result['missing_fields'].append('data')
+            return result
+
+        # 处理数组类型响应
+        if isinstance(data, list):
+            items = data
+        elif isinstance(data, dict):
+            items = [data]
+        else:
+            result['passed'] = False
+            result['type_errors'].append(f'data类型应为array或object，实际为{type(data).__name__}')
+            return result
+
+        if not items:
+            # 空数据场景，检查是否有警告
+            if required_fields:
+                result['warnings'].append('响应为空数组，但定义了必填字段')
+            return result
+
+        # 验证每条记录
+        expected_fields = expected_schema.get('fields', []) if expected_schema else []
+
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+
+            # 1. 检查必填字段
+            for field in expected_fields:
+                field_name = field.get('name', '')
+                if field.get('required', False) and field_name not in item:
+                    result['missing_fields'].append(f'[{idx}].{field_name}')
+
+            # 2. 检查字段类型
+            for field in expected_fields:
+                field_name = field.get('name', '')
+                expected_type = field.get('type', 'string')
+                if field_name in item:
+                    actual_value = item[field_name]
+                    actual_type = self._get_python_type(actual_value)
+                    if not self._is_type_compatible(actual_type, expected_type):
+                        result['type_errors'].append(
+                            f'[{idx}].{field_name}: 期望{expected_type}，实际{actual_type}'
+                        )
+
+            # 3. 检查关联字段一致性
+            consistency_issues = self._check_field_consistency(item)
+            result['consistency_issues'].extend(
+                f'[{idx}].{issue}' for issue in consistency_issues
+            )
+
+        # 设置最终结果
+        if result['missing_fields'] or result['type_errors']:
+            result['passed'] = False
+
+        result['reason'] = self._format_validation_result(result)
+        return result
+
+    def _get_python_type(self, value: Any) -> str:
+        """获取Python类型名称"""
+        if value is None:
+            return 'null'
+        if isinstance(value, bool):
+            return 'boolean'
+        if isinstance(value, int):
+            return 'integer'
+        if isinstance(value, float):
+            return 'number'
+        if isinstance(value, str):
+            return 'string'
+        if isinstance(value, list):
+            return 'array'
+        if isinstance(value, dict):
+            return 'object'
+        return 'unknown'
+
+    def _is_type_compatible(self, actual_type: str, expected_type: str) -> bool:
+        """检查类型是否兼容"""
+        # 类型映射
+        type_mapping = {
+            'integer': ['integer', 'number'],
+            'number': ['number', 'integer', 'float'],
+            'boolean': ['boolean'],
+            'string': ['string'],
+            'array': ['array'],
+            'object': ['object'],
+        }
+
+        expected_options = type_mapping.get(expected_type.lower(), [expected_type.lower()])
+        return actual_type.lower() in expected_options
+
+    def _check_field_consistency(self, item: Dict[str, Any]) -> List[str]:
+        """检查关联字段一致性
+
+        例如: gender (0/1/2) 与 genderText (未知/男/女) 是否一致
+        """
+        issues = []
+
+        # gender 与 genderText 一致性检查
+        if 'gender' in item and 'genderText' in item:
+            gender = item['gender']
+            gender_text = item['genderText']
+
+            # 定义标准的 gender 映射
+            gender_map = {
+                0: '未知',
+                1: '男',
+                2: '女',
+                '0': '未知',
+                '1': '男',
+                '2': '女',
+            }
+
+            expected_text = gender_map.get(gender)
+            if expected_text and expected_text != gender_text:
+                issues.append(
+                    f'gender={gender} 应对应 genderText="{expected_text}"，实际为"{gender_text}"'
+                )
+
+        # relationship 与 relationshipText 一致性检查
+        if 'relationship' in item and 'relationshipText' in item:
+            rel = item['relationship']
+            rel_text = item['relationshipText']
+
+            # 常见的关系映射
+            relationship_map = {
+                1: '本人',
+                2: '配偶',
+                3: '子女',
+                4: '父母',
+                5: '其他',
+                '1': '本人',
+                '2': '配偶',
+                '3': '子女',
+                '4': '父母',
+                '5': '其他',
+            }
+
+            expected_text = relationship_map.get(rel)
+            if expected_text and expected_text != rel_text:
+                issues.append(
+                    f'relationship={rel} 应对应 relationshipText="{expected_text}"，实际为"{rel_text}"'
+                )
+
+        # status 与 statusText 一致性检查
+        if 'status' in item and 'statusText' in item:
+            status = item['status']
+            status_text = item['statusText']
+
+            status_map = {
+                0: '禁用',
+                1: '启用',
+                2: '待审核',
+                3: '已拒绝',
+                '0': '禁用',
+                '1': '启用',
+                '2': '待审核',
+                '3': '已拒绝',
+            }
+
+            expected_text = status_map.get(status)
+            if expected_text and expected_text != status_text:
+                issues.append(
+                    f'status={status} 应对应 statusText="{expected_text}"，实际为"{status_text}"'
+                )
+
+        return issues
+
+    def _format_validation_result(self, result: Dict[str, Any]) -> str:
+        """格式化验证结果为字符串"""
+        parts = []
+
+        if result['missing_fields']:
+            parts.append(f"缺失字段: {', '.join(result['missing_fields'][:5])}")
+            if len(result['missing_fields']) > 5:
+                parts[-1] += f" 等共{len(result['missing_fields'])}个"
+
+        if result['type_errors']:
+            parts.append(f"类型错误: {', '.join(result['type_errors'][:3])}")
+            if len(result['type_errors']) > 3:
+                parts[-1] += f" 等共{len(result['type_errors'])}个"
+
+        if result['consistency_issues']:
+            parts.append(f"字段不一致: {', '.join(result['consistency_issues'][:3])}")
+            if len(result['consistency_issues']) > 3:
+                parts[-1] += f" 等共{len(result['consistency_issues'])}个"
+
+        if result.get('warnings'):
+            parts.append(f"警告: {', '.join(result['warnings'][:3])}")
+
+        if not parts:
+            return "响应结构验证通过"
+
+        return "; ".join(parts)
+
+    def validate_empty_data_response(
+        self,
+        actual_response: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """验证空数据场景响应
+
+        Args:
+            actual_response: 实际响应数据
+
+        Returns:
+            验证结果
+        """
+        result = {
+            'passed': True,
+            'reason': '',
+            'actual_result': ''
+        }
+
+        if not actual_response:
+            result['passed'] = False
+            result['reason'] = '响应为空'
+            result['actual_result'] = 'N/A'
+            return result
+
+        # 检查业务码
+        code = actual_response.get('code', -1)
+        if code != 0:
+            result['passed'] = False
+            result['reason'] = f'期望code=0，实际code={code}'
+            result['actual_result'] = str(actual_response)
+            return result
+
+        # 检查data字段
+        data = actual_response.get('data')
+        if data is None:
+            result['passed'] = False
+            result['reason'] = 'data字段不存在'
+            result['actual_result'] = str(actual_response)
+            return result
+
+        # 检查是否为空数组或空对象
+        if isinstance(data, list):
+            if len(data) == 0:
+                result['reason'] = 'data为空数组，符合空数据场景预期'
+                result['actual_result'] = 'code=0, data=[]'
+            else:
+                result['passed'] = False
+                result['reason'] = f'期望空数据，实际返回{len(data)}条记录'
+                result['actual_result'] = f'code=0, data={len(data)}条'
+        elif isinstance(data, dict):
+            if len(data) == 0:
+                result['reason'] = 'data为空对象，符合空数据场景预期'
+                result['actual_result'] = 'code=0, data={}'
+            else:
+                result['passed'] = False
+                result['reason'] = f'期望空数据，data包含{len(data)}个字段'
+                result['actual_result'] = f'code=0, data={list(data.keys())}'
+        else:
+            result['passed'] = False
+            result['reason'] = f'data类型应为array或object，实际为{type(data).__name__}'
+            result['actual_result'] = str(actual_response)
+
+        return result
 

@@ -4,6 +4,7 @@
 调用 Allure 命令生成 HTML 报告，支持优雅降级为简单 HTML 报告。
 """
 
+import html
 import json
 import shutil
 import subprocess
@@ -14,25 +15,46 @@ from typing import Any, Dict, List, Optional
 from src.nodes.allure_converter import AllureConverter
 
 
-def _format_response_with_array_details(json_str: str) -> str:
-    """格式化响应体
-
-    直接返回JSON格式化结果，不添加额外注释。
+def _escape_html(text: Any) -> str:
+    """转义HTML特殊字符，防止XSS攻击
 
     Args:
-        json_str: JSON字符串
+        text: 任意值，会被转换为字符串
 
     Returns:
-        格式化后的字符串
+        转义后的字符串
+    """
+    if text is None:
+        return ""
+    return html.escape(str(text), quote=True)
+
+
+def _format_response_with_array_details(data: Any) -> str:
+    """格式化响应体
+
+    直接返回JSON格式化结果，不添加额外注释。处理字符串或字典类型。
+
+    Args:
+        data: JSON字符串或字典
+
+    Returns:
+        格式化后的字符串（已转义HTML）
     """
     try:
-        data = json.loads(json_str)
-        if not isinstance(data, dict):
-            return json.dumps(data, indent=2, ensure_ascii=False)
-        # 直接格式化JSON，不添加额外注释
-        return json.dumps(data, indent=2, ensure_ascii=False)
+        # 如果已经是字典，直接使用
+        if isinstance(data, dict):
+            formatted = json.dumps(data, indent=2, ensure_ascii=False)
+        else:
+            # 如果是字符串，尝试解析为JSON
+            parsed = json.loads(data)
+            if not isinstance(parsed, dict):
+                formatted = json.dumps(parsed, indent=2, ensure_ascii=False)
+            else:
+                formatted = json.dumps(parsed, indent=2, ensure_ascii=False)
+        return html.escape(formatted, quote=True)
     except:
-        return json_str
+        # 如果解析失败，直接转义
+        return html.escape(str(data), quote=True)
 
 
 class ReportGenerator:
@@ -260,7 +282,7 @@ class ReportGenerator:
                 })
 
             # 如果有数据库验证，添加 database step
-            db_validation = result.get('db_validation', {})
+            db_validation = result.get('database_change', {})
             if db_validation:
                 db_step = {
                     'step': 'database',
@@ -288,7 +310,7 @@ class ReportGenerator:
                 'passed': assertion.get('passed', False),
                 'failure_reason': assertion.get('reason', '') if not assertion.get('passed', True) else '',
                 'step_results': step_results,
-                'db_validation': db_validation  # 保留原始db_validation供后续使用
+                'database_change': db_validation  # 保留原始数据供后续使用
             }
             converted.append(converted_result)
 
@@ -401,7 +423,7 @@ class ReportGenerator:
             ]
 
             # 如果有数据库验证，添加 database step
-            db_validation = result.get('db_validation', {})
+            db_validation = result.get('database_change', {})
             if db_validation:
                 db_step = {
                     'step': 'database',
@@ -428,7 +450,7 @@ class ReportGenerator:
                 'passed': assertion.get('passed', False),
                 'failure_reason': assertion.get('reason', ''),
                 'step_results': step_results,
-                'db_validation': db_validation  # 保留原始db_validation供后续使用
+                'database_change': db_validation  # 保留原始数据供后续使用
             }
             results.append(converted)
 
@@ -461,17 +483,95 @@ class ReportGenerator:
         with open(report_output_dir / "index.html", 'w', encoding='utf-8') as f:
             f.write(index_html)
 
-        # 为每个接口生成独立报告
+        # 收集所有失败用例用于生成汇总报告
+        all_failed_results = []
+
+        # 只为本次测试的接口生成报告
         for data in all_data:
             file_name = data['file_name']
             results = data['results']
             summary = data['summary']
             # 转换新格式结果为报告期望格式
             results = self._convert_results_format(results)
-            self._build_and_save_report(summary, results, report_output_dir, file_name)
+
+            # 收集失败用例
+            for result in results:
+                if not result.get('passed', False):
+                    all_failed_results.append(result)
+
+            # 只生成主报告，不再生成单独的失败报告
+            self._build_single_report(summary, results, report_output_dir, file_name)
+
+        # 生成失败用例汇总报告
+        self._generate_failed_summary_report(all_failed_results, report_output_dir)
 
         # 更新 latest 链接
         self._update_latest_link(self.reports_dir / "latest", report_output_dir)
+
+    def _build_single_report(
+        self,
+        summary: Dict[str, Any],
+        results: List[Dict[str, Any]],
+        report_output_dir: Path,
+        report_name: str
+    ) -> None:
+        """构建并保存单个接口报告（不包含失败用例报告）
+
+        Args:
+            summary: 测试摘要
+            results: 测试结果列表
+            report_output_dir: 报告输出目录
+            report_name: 报告名称（用于生成 HTML 文件名）
+        """
+        report_output_dir.mkdir(parents=True, exist_ok=True)
+
+        # 如果结果已经有 step_results 字段，说明已经转换过，直接使用
+        # 否则需要转换（避免双重转换导致数据丢失）
+        if results and len(results) > 0 and 'step_results' in results[0]:
+            converted_results = results
+        else:
+            converted_results = self._convert_results_format(results)
+
+        html_content = self._build_html_report(summary, converted_results, report_name)
+
+        # HTML 文件名：report_接口名.html
+        html_filename = f"report_{report_name}.html"
+        with open(report_output_dir / html_filename, 'w', encoding='utf-8') as f:
+            f.write(html_content)
+
+    def _generate_failed_summary_report(
+        self,
+        failed_results: List[Dict[str, Any]],
+        report_output_dir: Path
+    ) -> None:
+        """生成失败用例汇总报告
+
+        Args:
+            failed_results: 所有失败用例列表
+            report_output_dir: 报告输出目录
+        """
+        if not failed_results:
+            print(f"  无失败用例，不生成失败报告")
+            return
+
+        # 注意：failed_results 已经在 _build_combined_report() 中转换过了，无需再次转换
+
+        # 计算摘要
+        failed_summary = {
+            'total': len(failed_results),
+            'passed': 0,
+            'failed': len(failed_results),
+            'pass_rate': 0
+        }
+
+        # 生成失败报告
+        html_content = self._build_html_report(failed_summary, failed_results, "失败用例汇总")
+
+        # 文件名：failed.html
+        with open(report_output_dir / "failed.html", 'w', encoding='utf-8') as f:
+            f.write(html_content)
+
+        print(f"  失败用例报告已生成: {report_output_dir / 'failed.html'}")
 
     def _build_combined_index_html(
         self,
@@ -694,12 +794,64 @@ class ReportGenerator:
         """
         report_output_dir.mkdir(parents=True, exist_ok=True)
 
-        html_content = self._build_html_report(summary, results, report_name)
+        # 如果结果已经有 step_results 字段，说明已经转换过，直接使用
+        # 否则需要转换（避免双重转换导致数据丢失）
+        if results and len(results) > 0 and 'step_results' in results[0]:
+            converted_results = results
+        else:
+            converted_results = self._convert_results_format(results)
+
+        html_content = self._build_html_report(summary, converted_results, report_name)
 
         # HTML 文件名：report_接口名.html
         html_filename = f"report_{report_name}.html"
         with open(report_output_dir / html_filename, 'w', encoding='utf-8') as f:
             f.write(html_content)
+
+        # 生成失败用例报告
+        self._build_and_save_failed_report(summary, converted_results, report_output_dir, report_name)
+
+    def _build_and_save_failed_report(
+        self,
+        summary: Dict[str, Any],
+        results: List[Dict[str, Any]],
+        report_output_dir: Path,
+        report_name: str = "report"
+    ) -> None:
+        """构建并保存失败用例报告
+
+        Args:
+            summary: 测试摘要
+            results: 测试结果列表（已转换格式）
+            report_output_dir: 报告输出目录
+            report_name: 报告名称（用于生成 HTML 文件名）
+        """
+        # 筛选失败用例：passed 为 False 的用例（排除 None 和 True）
+        failed_results = [r for r in results if r.get('passed') is False]
+
+        # 如果没有失败用例，跳过
+        if not failed_results:
+            print(f"  无失败用例，不生成失败报告")
+            return
+
+        # 计算失败用例的摘要
+        failed_summary = {
+            'total': len(failed_results),
+            'passed': 0,
+            'failed': len(failed_results),
+            'pass_rate': 0
+        }
+
+        # 生成失败报告（统一命名为 failed.html）
+        failed_report_name = f"失败用例汇总"
+        html_content = self._build_html_report(failed_summary, failed_results, failed_report_name)
+
+        # 文件名：failed.html
+        html_filename = "failed.html"
+        with open(report_output_dir / html_filename, 'w', encoding='utf-8') as f:
+            f.write(html_content)
+
+        print(f"  失败用例报告已生成: {report_output_dir / html_filename}")
 
     def _update_single_link(self, link_path: Path, target_dir: Path) -> None:
         """更新单个最新报告链接
@@ -804,6 +956,13 @@ class ReportGenerator:
             # 获取状态码用于判断底色
             status_code = None
             step_results = result.get('step_results', [])
+
+            # 检查是否有执行结果（用于判断是否为"未执行/生成失败"用例）
+            has_execution = len(step_results) > 0
+            if not has_execution:
+                # 检查原始数据中是否有 http_result
+                has_execution = bool(result.get('http_result'))
+
             for step in step_results:
                 exec_result = step.get('execution', {})
                 status_code = exec_result.get('status_code')
@@ -812,9 +971,15 @@ class ReportGenerator:
 
             # 根据通过状态和状态码确定样式类
             result_passed = result.get('passed')
-            if result_passed:
+            if not has_execution:
+                # 未执行/生成失败的用例
+                status_class = "not-executed"
+                bg_class = "bg-not-executed"
+                status_text = "未执行"
+            elif result_passed:
                 status_class = "passed"
                 bg_class = "bg-passed"
+                status_text = "通过"
             else:
                 if status_code and status_code >= 500:
                     status_class = "failed-5xx"
@@ -822,11 +987,10 @@ class ReportGenerator:
                 else:
                     status_class = "failed"
                     bg_class = "bg-failed"
-
-            status_text = "通过" if result_passed else "失败"
-            case_id = result.get('case_id', 'N/A')
-            title = result.get('title', 'N/A')
-            failure_reason = result.get('failure_reason', '')
+                status_text = "失败"
+            case_id = _escape_html(result.get('case_id', 'N/A'))
+            title = _escape_html(result.get('title', 'N/A'))
+            failure_reason = _escape_html(result.get('failure_reason', ''))
             case_anchor = f"case-{idx}"
 
             # 提取请求和响应详情
@@ -835,6 +999,7 @@ class ReportGenerator:
             response_details = ""
             token_details = ""
             validation_details = ""
+            db_details = ""
 
             for step in step_results:
                 step_name = step.get('step', '')
@@ -843,8 +1008,8 @@ class ReportGenerator:
 
                 if step_name == 'request':
                     # 请求详情
-                    url = exec_result.get('url', 'N/A')
-                    method = exec_result.get('method', 'N/A')
+                    url = _escape_html(exec_result.get('url', 'N/A'))
+                    method = _escape_html(exec_result.get('method', 'N/A'))
                     duration = exec_result.get('duration_ms', 0)
                     body = exec_result.get('body', '')
                     params = exec_result.get('params', {})
@@ -857,9 +1022,9 @@ class ReportGenerator:
                     if (auth_header == 'N/A' or not auth_header) and self.default_token:
                         auth_header = f'Bearer {self.default_token}'
 
-                    # 格式化请求参数和请求体
-                    params_display = json.dumps(params, indent=2, ensure_ascii=False) if params else '无'
-                    body_display = json.dumps(body, indent=2, ensure_ascii=False) if isinstance(body, (dict, list)) else (body if body else '无')
+                    # 格式化请求参数和请求体（使用转义函数）
+                    params_display = _escape_html(json.dumps(params, indent=2, ensure_ascii=False)) if params else '无'
+                    body_display = _escape_html(json.dumps(body, indent=2, ensure_ascii=False)) if isinstance(body, (dict, list)) else _escape_html(body if body else '无')
 
                     request_details = f"""
                     <div class="request-details">
@@ -887,7 +1052,7 @@ class ReportGenerator:
                     <div class="token-details">
                         <h4>Token</h4>
                         <table class="details-table">
-                            <tr><td class="label">Authorization</td><td class="value token">{auth_header}</td></tr>
+                            <tr><td class="label">Authorization</td><td class="value token">{_escape_html(auth_header)}</td></tr>
                         </table>
                     </div>
                     """ if auth_header and auth_header != 'N/A' else ''
@@ -914,23 +1079,28 @@ class ReportGenerator:
 
                     # 验证详情 - 显示预期规则和实际结果
                     validation_details = ""
-                    db_details = ""
 
                     # 获取数据库验证信息
-                    db_validation = result.get('db_validation', {})
+                    db_validation = result.get('database_change', {})
                     if db_validation:
                         db_operation = db_validation.get('operation', 'unknown')
                         db_change_type = db_validation.get('change_type', 'unknown')
                         db_before = db_validation.get('before_state')
                         db_after = db_validation.get('after_state')
                         db_success = db_validation.get('success', False)
+                        db_source = db_validation.get('source', 'compare')  # compare/tracker
+                        db_tables = db_validation.get('tables', [])
+                        db_tracker_details = db_validation.get('tracker_details', [])
 
-                        # 格式化数据库状态
-                        def format_db_state(state):
+                        # 格式化数据库状态（增加长度限制以完整展示）
+                        def format_db_state(state, max_len=2000):
                             if state is None:
                                 return "无数据"
                             display = {k: v for k, v in state.items() if k not in ['_row', '_cursor']}
-                            return json.dumps(display, indent=2, ensure_ascii=False, default=str)[:500]
+                            formatted = json.dumps(display, indent=2, ensure_ascii=False, default=str)
+                            if len(formatted) > max_len:
+                                return _escape_html(formatted[:max_len] + f"\n... (共 {len(formatted)} 字符，已截断)")
+                            return _escape_html(formatted)
 
                         before_display = format_db_state(db_before)
                         after_display = format_db_state(db_after)
@@ -953,6 +1123,19 @@ class ReportGenerator:
                             db_op_label = "查询数据"
                             db_change_label = "查询结果"
 
+                        # 来源标识
+                        source_label = "追踪器" if db_source == 'tracker' else "对比"
+                        source_badge = f'<span class="validation-status passed">{_escape_html(source_label)}</span>'
+
+                        # 表信息
+                        tables_info = ""
+                        if db_tables:
+                            tables_info = f'''
+                                <tr>
+                                    <td class="label">涉及表</td>
+                                    <td class="value">{_escape_html(", ".join(db_tables))}</td>
+                                </tr>'''
+
                         # 查询操作不显示验证状态
                         if is_write:
                             db_status = "通过" if db_success else "失败"
@@ -961,53 +1144,87 @@ class ReportGenerator:
                                 <tr>
                                     <td class="label">验证状态</td>
                                     <td class="value">
-                                        <span class="validation-status {db_status_class}">{db_status}</span>
+                                        <span class="validation-status {db_status_class}">{_escape_html(db_status)}</span>
                                     </td>
+                                </tr>
+                                <tr>
+                                    <td class="label">变化类型</td>
+                                    <td class="value">{_escape_html(db_change_type)}</td>
                                 </tr>'''
                         else:
                             status_row = ""
 
-                        db_details = f"""
+                        # 构建数据库详情
+                        if is_write:
+                            # 构建追踪器详细信息
+                            tracker_details_html = ""
+                            if db_tracker_details:
+                                details_list = []
+                                for detail in db_tracker_details[:5]:  # 最多显示5条
+                                    detail_table = _escape_html(detail.get('table', 'unknown'))
+                                    detail_op = _escape_html(detail.get('operation', 'unknown'))
+                                    detail_before = _escape_html(json.dumps(detail.get('before', {}), indent=4, ensure_ascii=False, default=str)[:300])
+                                    detail_after = _escape_html(json.dumps(detail.get('after', {}), indent=4, ensure_ascii=False, default=str)[:300])
+                                    details_list.append(f"- 表: {detail_table}, 操作: {detail_op}\n  Before: {detail_before}\n  After: {detail_after}")
+                                tracker_content = "\n".join(details_list)
+                                tracker_details_html = f'''
+                                <details>
+                                    <summary>详细变更信息</summary>
+                                    <pre class="code-block small">{tracker_content}</pre>
+                                </details>'''
+
+                            db_details = f"""
                         <div class="db-details">
-                            <h4>数据库{'验证' if is_write else '数据'}</h4>
+                            <h4>数据库验证 {source_badge}</h4>
                             <table class="details-table">
                                 <tr>
                                     <td class="label">操作类型</td>
-                                    <td class="value">{db_op_label}</td>
+                                    <td class="value">{_escape_html(db_op_label)}</td>
                                 </tr>
+                                {tables_info}
                                 {status_row}
                             </table>
                             <details open>
-                                <summary>{'执行前' if is_write else '查询结果'}</summary>
-                                <pre class="code-block small">{before_display if is_write else after_display if after_display else before_display}</pre>
+                                <summary>执行前 (Before)</summary>
+                                <pre class="code-block small">{before_display}</pre>
                             </details>
-                            """
-
-                        # 添加执行后数据的条件逻辑
-                        if is_write and after_display != "无数据":
-                            db_details += f"""
-                            <details>
-                                <summary>执行后数据</summary>
+                            <details open>
+                                <summary>执行后 (After)</summary>
                                 <pre class="code-block small">{after_display}</pre>
                             </details>
-                            """
-
-                        db_details += """
+                            {tracker_details_html}
+                        </div>"""
+                        else:
+                            # 查询操作只显示结果
+                            display_data = after_display if after_display != "无数据" else before_display
+                            db_details = f"""
+                        <div class="db-details">
+                            <h4>查询数据</h4>
+                            <table class="details-table">
+                                <tr>
+                                    <td class="label">变化类型</td>
+                                    <td class="value">{_escape_html(db_change_type)}</td>
+                                </tr>
+                            </table>
+                            <details open>
+                                <summary>查询结果</summary>
+                                <pre class="code-block small">{display_data}</pre>
+                            </details>
                         </div>
                         """
 
                     if analysis:
                         expected = result.get('validation', {})  # 预期验证规则
-                        actual_result = analysis.get('actual_result', '')
-                        analysis_reason = analysis.get('reason', '')
+                        actual_result = _escape_html(analysis.get('actual_result', ''))
+                        analysis_reason = _escape_html(analysis.get('reason', ''))
                         analysis_passed = analysis.get('passed', True)
 
                         # 获取验证规则显示
                         expected_rules = ""
                         if expected:
-                            expected_rules = json.dumps(expected, indent=2, ensure_ascii=False)
+                            expected_rules = _escape_html(json.dumps(expected, indent=2, ensure_ascii=False))
                         else:
-                            expected_rules = "使用默认验证规则（status_code=200, data存在）"
+                            expected_rules = _escape_html("使用默认验证规则（status_code=200, data存在）")
 
                         validation_details = f"""
                         <div class="validation-details">
@@ -1198,6 +1415,9 @@ class ReportGenerator:
         .sidebar-case.bg-failed-5xx {{ background: #fee2e2; }}
         .sidebar-case.bg-failed-5xx:hover {{ background: #fecaca; }}
         .sidebar-case.bg-failed-5xx.active {{ background: #fca5a5; }}
+        .sidebar-case.bg-not-executed {{ background: #f1f5f9; }}
+        .sidebar-case.bg-not-executed:hover {{ background: #e2e8f0; }}
+        .sidebar-case.bg-not-executed.active {{ background: #cbd5e1; }}
         .sidebar-status-indicator {{
             width: 8px;
             height: 8px;
@@ -1310,6 +1530,13 @@ class ReportGenerator:
         .case.bg-failed-5xx {{
             background: #fef2f2;
             border: 1px solid #fecaca;
+        }}
+        .case.bg-not-executed {{
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+        }}
+        .case.not-executed .case-header {{
+            border-left: 4px solid #94a3b8;
         }}
         .case-id {{
             font-weight: bold;

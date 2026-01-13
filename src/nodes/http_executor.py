@@ -206,7 +206,7 @@ class HTTPExecutor:
 
         Args:
             custom_headers: 自定义请求头
-            token: 认证 Token（根据目录确定，不使用默认token）
+            token: 认证 Token
 
         Returns:
             完整的请求头字典
@@ -216,7 +216,7 @@ class HTTPExecutor:
             'Accept': 'application/json',
         }
 
-        # 只在 custom_headers 中有 Authorization 时才添加，不自动添加
+        # 复制自定义请求头
         if custom_headers:
             for key, value in custom_headers.items():
                 if key == self.token_header and isinstance(value, str):
@@ -229,6 +229,10 @@ class HTTPExecutor:
                     elif value == 'Bearer token':
                         value = f'Bearer {token}' if token else ''
                 headers[key] = value
+
+        # 如果没有 Authorization header，自动添加
+        if self.token_header not in headers and token:
+            headers[self.token_header] = f'Bearer {token}'
 
         return headers
 
