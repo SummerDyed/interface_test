@@ -421,8 +421,334 @@ class ReportGenerator:
             results = self._convert_results_format(results)
             self._build_and_save_report(summary, results, report_output_dir, file_name)
 
+        # 生成失败用例汇总报告
+        self._generate_failures_report(all_data, report_output_dir, timestamp)
+
         # 更新 latest 链接
         self._update_latest_link(self.reports_dir / "latest", report_output_dir)
+
+    def _generate_failures_report(
+        self,
+        all_data: List[Dict[str, Any]],
+        report_output_dir: Path,
+        timestamp: str
+    ) -> None:
+        """生成所有失败用例的汇总报告
+
+        Args:
+            all_data: 所有结果数据列表
+            report_output_dir: 报告输出目录
+            timestamp: 时间戳
+        """
+        # 收集所有失败用例
+        all_failures = []
+        for data in all_data:
+            file_name = data['file_name']
+            results = data.get('results', [])
+            for result in results:
+                assertion = result.get('assertion', {})
+                if not assertion.get('passed', True):
+                    # 添加来源接口名称
+                    result_copy = result.copy()
+                    result_copy['interface_name'] = file_name
+                    all_failures.append(result_copy)
+
+        if not all_failures:
+            # 没有失败用例，不生成报告
+            return
+
+        failed_count = len(all_failures)
+
+        # 构建失败用例详情
+        details_html = ""
+        for idx, result in enumerate(all_failures):
+            interface_name = result.get('interface_name', 'N/A')
+            case_id = result.get('case_id', 'N/A')
+            title = result.get('title', 'N/A')
+            assertion = result.get('assertion', {})
+            http_result = result.get('http_result', {})
+            failure_reason = assertion.get('reason', '')
+            actual_result = assertion.get('actual_result', '')
+            status_code = http_result.get('status_code', 'N/A')
+            response = http_result.get('response', '')
+
+            # 格式化响应体
+            if response:
+                if isinstance(response, str):
+                    try:
+                        response = json.loads(response)
+                    except:
+                        pass
+
+            details_html += f"""
+            <div class="failure-case" id="failure-{idx}">
+                <div class="failure-header">
+                    <span class="interface-tag">{interface_name}</span>
+                    <span class="case-id">[{case_id}]</span>
+                    <span class="case-title">{title}</span>
+                    <span class="status-badge failed">失败</span>
+                </div>
+                <div class="failure-body">
+                    <div class="error-summary">
+                        <span class="error-code">HTTP {status_code}</span>
+                        <span class="error-reason">{failure_reason[:200]}...</span>
+                    </div>
+                    <details>
+                        <summary>详细信息</summary>
+                        <div class="detail-content">
+                            <h4>请求信息</h4>
+                            <pre class="code-block">{json.dumps(result.get('request', {}), indent=2, ensure_ascii=False)}</pre>
+                            <h4>响应信息</h4>
+                            <pre class="code-block">{json.dumps(response, indent=2, ensure_ascii=False)}</pre>
+                            <h4>失败原因</h4>
+                            <pre class="code-block">{failure_reason}</pre>
+                            <h4>实际结果</h4>
+                            <pre class="code-block">{actual_result}</pre>
+                        </div>
+                    </details>
+                </div>
+            </div>
+            """
+
+        # 按接口分组显示
+        failures_by_interface = {}
+        for result in all_failures:
+            interface = result.get('interface_name', '未知接口')
+            if interface not in failures_by_interface:
+                failures_by_interface[interface] = []
+            failures_by_interface[interface].append(result)
+
+        interface_summary_html = ""
+        for interface, failures in failures_by_interface.items():
+            interface_summary_html += f"""
+            <div class="interface-failure-summary">
+                <div class="interface-name">{interface}</div>
+                <div class="failure-count">{len(failures)} 个失败用例</div>
+            </div>
+            """
+
+        html_content = f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>失败用例报告 - {timestamp}</title>
+    <style>
+        :root {{
+            --primary-color: #4a6cf7;
+            --danger-color: #ef4444;
+            --bg-color: #f8fafc;
+            --card-bg: #ffffff;
+            --text-primary: #1e293b;
+            --text-secondary: #64748b;
+            --border-color: #e2e8f0;
+        }}
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            margin: 0;
+            padding: 20px;
+            background: var(--bg-color);
+            color: var(--text-primary);
+            line-height: 1.6;
+        }}
+        .container {{
+            max-width: 1200px;
+            margin: 0 auto;
+        }}
+        h1 {{
+            color: var(--danger-color);
+            font-size: 28px;
+            margin-bottom: 30px;
+            padding-bottom: 15px;
+            border-bottom: 3px solid var(--danger-color);
+        }}
+        .summary {{
+            background: var(--card-bg);
+            border-radius: 12px;
+            padding: 25px;
+            margin-bottom: 30px;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
+            border-left: 4px solid var(--danger-color);
+        }}
+        .stats {{
+            display: flex;
+            gap: 20px;
+            flex-wrap: wrap;
+            margin-top: 20px;
+        }}
+        .stat {{
+            flex: 1;
+            min-width: 150px;
+            padding: 20px;
+            background: linear-gradient(135deg, #fef2f2 0%, #fee2e2 100%);
+            border-radius: 10px;
+            text-align: center;
+            border: 1px solid #fecaca;
+        }}
+        .stat .number {{
+            font-size: 36px;
+            font-weight: bold;
+            color: var(--danger-color);
+        }}
+        .stat .label {{
+            color: var(--text-secondary);
+            font-size: 14px;
+            margin-top: 5px;
+        }}
+        .failure-case {{
+            background: var(--card-bg);
+            border-radius: 12px;
+            margin-bottom: 20px;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
+            overflow: hidden;
+            border: 1px solid #fecaca;
+        }}
+        .failure-header {{
+            padding: 15px 20px;
+            background: linear-gradient(135deg, #fef2f2 0%, #fee2e2 100%);
+            border-bottom: 1px solid var(--border-color);
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+        }}
+        .interface-tag {{
+            background: var(--primary-color);
+            color: white;
+            padding: 2px 10px;
+            border-radius: 4px;
+            font-size: 12px;
+        }}
+        .case-id {{
+            font-weight: bold;
+            color: var(--text-secondary);
+        }}
+        .case-title {{
+            flex: 1;
+            font-weight: 500;
+        }}
+        .status-badge {{
+            padding: 4px 12px;
+            border-radius: 20px;
+            font-size: 12px;
+            font-weight: 600;
+        }}
+        .status-badge.failed {{
+            background: #fee2e2;
+            color: #dc2626;
+        }}
+        .failure-body {{
+            padding: 15px 20px;
+        }}
+        .error-summary {{
+            display: flex;
+            align-items: center;
+            gap: 15px;
+            margin-bottom: 15px;
+            flex-wrap: wrap;
+        }}
+        .error-code {{
+            background: #fef2f2;
+            color: var(--danger-color);
+            padding: 4px 12px;
+            border-radius: 6px;
+            font-weight: bold;
+            font-size: 14px;
+        }}
+        .error-reason {{
+            color: var(--text-secondary);
+            font-size: 14px;
+        }}
+        details {{
+            margin-top: 10px;
+        }}
+        details summary {{
+            cursor: pointer;
+            color: var(--primary-color);
+            font-size: 14px;
+            padding: 8px 0;
+        }}
+        details summary:hover {{
+            color: #3b5bdb;
+        }}
+        .detail-content {{
+            padding: 15px 0;
+        }}
+        .detail-content h4 {{
+            margin: 15px 0 10px 0;
+            color: var(--text-primary);
+            font-size: 14px;
+        }}
+        .code-block {{
+            background: #1e293b;
+            color: #e2e8f0;
+            padding: 12px;
+            border-radius: 8px;
+            font-family: 'Monaco', 'Consolas', monospace;
+            font-size: 12px;
+            overflow-x: auto;
+            margin: 8px 0;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }}
+        .timestamp {{
+            text-align: right;
+            color: var(--text-secondary);
+            font-size: 12px;
+            margin-top: 30px;
+        }}
+        .back-link {{
+            display: inline-block;
+            padding: 8px 16px;
+            background: var(--primary-color);
+            color: white;
+            text-decoration: none;
+            border-radius: 6px;
+            font-size: 14px;
+            margin-bottom: 20px;
+        }}
+        .back-link:hover {{
+            background: #3b5bdb;
+        }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <a href="index.html" class="back-link">← 返回总览</a>
+        <h1>失败用例报告 - {timestamp}</h1>
+
+        <div class="summary">
+            <h2>失败汇总</h2>
+            <div class="stats">
+                <div class="stat">
+                    <div class="number">{failed_count}</div>
+                    <div class="label">失败用例数</div>
+                </div>
+                <div class="stat">
+                    <div class="number">{len(failures_by_interface)}</div>
+                    <div class="label">涉及接口数</div>
+                </div>
+            </div>
+        </div>
+
+        <h2>按接口分组</h2>
+        {interface_summary_html}
+
+        <h2>失败用例详情</h2>
+        {details_html}
+
+        <div class="timestamp">
+            报告生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        with open(report_output_dir / "report_failures.html", 'w', encoding='utf-8') as f:
+            f.write(html_content)
+
+        print(f"  失败用例报告已生成: {report_output_dir / 'report_failures.html'}")
 
     def _build_combined_index_html(
         self,

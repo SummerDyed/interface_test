@@ -344,6 +344,21 @@ class TestExecutor:
 
             # 使用 request + expected 新格式
             elif request:
+                # 检查是否是无认证用例
+                case_id = test_case.get('case_id', '')
+                description = test_case.get('description', '')
+                is_no_auth_case = (
+                    case_id.startswith('NOR_NOAUTH_') or
+                    '无认证' in description or
+                    '无Authorization' in description or
+                    '不带Authorization' in description
+                )
+
+                # 如果是无认证用例，确保headers中没有Authorization
+                if is_no_auth_case and 'headers' in request:
+                    if 'Authorization' in request['headers']:
+                        del request['headers']['Authorization']
+
                 execution_result = self._execute_request(request)
 
                 # 分析响应
@@ -482,9 +497,11 @@ class TestExecutor:
         token = auth_config.get('default_token', '')
         if token:
             headers = dict(headers)
-            # 如果没有 Authorization header，自动添加
+            # 如果没有 Authorization header，自动添加（但只有当需要认证时）
             if 'Authorization' not in headers:
-                headers['Authorization'] = f"Bearer {token}"
+                # 只有当headers不是空的时候才自动添加，避免破坏无认证测试
+                if headers:  # 如果headers不是空的，说明需要认证
+                    headers['Authorization'] = f"Bearer {token}"
             # 替换 ${TOKEN} 占位符
             elif headers.get('Authorization') == 'Bearer ${TOKEN}':
                 headers['Authorization'] = f"Bearer {token}"

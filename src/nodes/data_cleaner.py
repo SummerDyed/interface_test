@@ -349,6 +349,8 @@ class DataCleaner:
                                     param_info['example'] = schema['example']
                                 if 'enum' in schema:
                                     param_info['enum_values'] = schema['enum']
+                                if 'default' in schema:
+                                    param_info['default'] = schema['default']
 
                             parameters.append(param_info)
 
@@ -465,8 +467,10 @@ class DataCleaner:
             # 获取示例值
             if 'example' in field_schema:
                 field_info['example'] = field_schema['example']
-            elif 'default' in field_schema:
-                field_info['example'] = field_schema['default']
+
+            # 获取默认值
+            if 'default' in field_schema:
+                field_info['default'] = field_schema['default']
 
             # 获取枚举值
             if 'enum' in field_schema:
@@ -728,12 +732,13 @@ class DataCleaner:
             param_name = p.get('name', '')
             param_type = p.get('type', 'string')
             example = p.get('example', '')
+            # 为空时使用合理的默认值，而非占位符
             if param_type == 'boolean':
-                all_params_default[param_name] = False if example == '' else example
+                all_params_default[param_name] = example if example else True
             elif param_type in ['integer', 'number']:
-                all_params_default[param_name] = 0 if example == '' else example
+                all_params_default[param_name] = example if example else 1
             else:
-                all_params_default[param_name] = '' if example == '' else example
+                all_params_default[param_name] = example if example else f'<{param_name}_测试值>'
 
         # 构建 body 参数的示例值（用于 POST 请求的完整 body）
         body_example = {}
@@ -741,12 +746,13 @@ class DataCleaner:
             param_name = p.get('name', '')
             param_type = p.get('type', 'string')
             example = p.get('example', '')
+            # 为空时使用合理的默认值，而非空字符串
             if param_type == 'boolean':
-                body_example[param_name] = False if example == '' else example
+                body_example[param_name] = example if example else True
             elif param_type in ['integer', 'number']:
-                body_example[param_name] = 0 if example == '' else example
+                body_example[param_name] = example if example else 1
             else:
-                body_example[param_name] = '' if example == '' else example
+                body_example[param_name] = example if example else f'<{param_name}_测试值>'
 
         # 构建参数描述
         params_desc = []
@@ -800,7 +806,15 @@ class DataCleaner:
             for p in params_desc:
                 param_name = p['name']
                 param_type = p['type']
-                example_val = p['example'] if p['example'] else f'<{param_type}_有效值>'
+                # 为空时使用合理的默认值，而非占位符
+                if p['example']:
+                    example_val = p['example']
+                elif param_type in ['integer', 'number']:
+                    example_val = 1
+                elif param_type == 'boolean':
+                    example_val = True
+                else:
+                    example_val = f'{param_name}_测试值'
                 enum_vals = p['enum']
                 param_in = p['in']
 
@@ -1569,7 +1583,7 @@ class DataCleaner:
             })
 
         # ===== 无参数的接口（认证等测试）=====
-        if not params_desc and method == 'GET':
+        if not params_desc:
             # 正常无认证请求
             entries.append({
                 'case_id': 'NOR_NOAUTH_001',

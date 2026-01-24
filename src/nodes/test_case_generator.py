@@ -123,6 +123,7 @@ class TestCaseGenerator:
         title = entry.get('title', '')
         description = entry.get('description', '')
         prompt = entry.get('prompt', '')
+        entry_context = entry.get('context', {})
         context = entry.get('context', {})
 
         print(f"  处理用例: {case_id} - {title}")
@@ -132,6 +133,17 @@ class TestCaseGenerator:
         # 每个用例独立会话，生成和断言在同一会话中复用上下文
         system_prompt = """你是一个专业的API测试用例生成器。根据测试要求设计和业务场景设计完整的测试用例JSON。
 
+【核心要求】
+1. 生成真实的测试数据：所有参数值必须是符合业务逻辑的、真实可用的数据
+2. 禁止使用占位符：不允许使用 `<xxx_测试值>`、`xxx_default_value` 等占位符
+3. 禁止硬编码值：不要使用 `test`、`demo`、`123` 等无意义的硬编码值
+
+【参数值生成规范】
+1. 字符串参数：根据参数含义生成有意义的真实文本
+2. 数值参数：使用合理的业务数值
+3. 布尔参数：true/false
+4. 对象/数组参数：使用真实的JSON结构
+
 【设计原则】
 1. 根据API文档中的参数定义和约束条件设计有效等价类测试，覆盖正常业务场景
 2. 根据参数类型、约束条件设计无效等价类测试：类型错误、空值、超长值、特殊字符、格式错误等
@@ -140,7 +152,6 @@ class TestCaseGenerator:
 
 【边界值测试要求 - 核心原则：类型不一致】
 边界值测试的目的是验证服务器对【类型错误】的校验能力，使用与参数声明类型不一致的值：
-
 - integer类型参数：使用浮点数、字符串、超大/小数等非整数类型值测试服务器类型校验
 - string类型参数：使用超出长度限制的值测试服务器长度校验
 - number类型参数：使用非数值类型值测试服务器类型校验
@@ -165,7 +176,7 @@ class TestCaseGenerator:
 
 只返回JSON数组，不要任何其他文字。JSON必须严格合法。"""
 
-        test_case = self._generate_case(prompt, case_id, system_prompt)
+        test_case = self._generate_case(prompt, case_id, system_prompt, entry_context)
         if not test_case:
             print(f"    错误: 生成测试用例失败")
             return None
@@ -230,6 +241,17 @@ class TestCaseGenerator:
         # 预定义system_prompt（所有用例复用同一个）
         system_prompt = """你是一个专业的API测试用例生成器。根据测试要求设计和业务场景设计完整的测试用例JSON。
 
+【核心要求】
+1. 生成真实的测试数据：所有参数值必须是符合业务逻辑的、真实可用的数据
+2. 禁止使用占位符：不允许使用 `<xxx_测试值>`、`xxx_default_value` 等占位符
+3. 禁止硬编码值：不要使用 `test`、`demo`、`123` 等无意义的硬编码值
+
+【参数值生成规范】
+1. 字符串参数：根据参数含义生成有意义的真实文本
+2. 数值参数：使用合理的业务数值
+3. 布尔参数：true/false
+4. 对象/数组参数：使用真实的JSON结构
+
 【设计原则】
 1. 根据API文档中的参数定义和约束条件设计有效等价类测试，覆盖正常业务场景
 2. 根据参数类型、约束条件设计无效等价类测试：类型错误、空值、超长值、特殊字符、格式错误等
@@ -238,7 +260,6 @@ class TestCaseGenerator:
 
 【边界值测试要求 - 核心原则：类型不一致】
 边界值测试的目的是验证服务器对【类型错误】的校验能力，使用与参数声明类型不一致的值：
-
 - integer类型参数：使用浮点数、字符串、超大/小数等非整数类型值测试服务器类型校验
 - string类型参数：使用超出长度限制的值测试服务器长度校验
 - number类型参数：使用非数值类型值测试服务器类型校验
@@ -272,7 +293,8 @@ class TestCaseGenerator:
             try:
                 case_id = entry.get('case_id', f'UNKNOWN_{idx}')
                 prompt = entry.get('prompt', '')
-                test_case = self._generate_case(prompt, case_id, system_prompt)
+                entry_context = entry.get('context', {})
+                test_case = self._generate_case(prompt, case_id, system_prompt, entry_context)
                 return idx, test_case
             except Exception as e:
                 print(f"    生成异常: {e}")
@@ -293,6 +315,11 @@ class TestCaseGenerator:
         print(f"  保存测试用例到 test_cases/ 目录...")
         for i in range(n):
             if test_cases[i]:
+                # 补全缺失的必填字段
+                prompt = entries[i].get('prompt', '')
+                entry_context = entries[i].get('context', {})
+                test_cases[i] = self._complete_required_fields(test_cases[i], prompt, entry_context)
+
                 case_id = entries[i].get('case_id', f'_{i}')
                 self._save_test_case(test_cases[i], interface_summary, case_id)
                 print(f"    [{i+1}/{n}] 已保存: cases_{interface_summary}_{case_id}.json")
@@ -426,7 +453,8 @@ class TestCaseGenerator:
         self,
         prompt: str,
         case_id: str,
-        system_prompt: str
+        system_prompt: str,
+        entry_context: Dict[str, Any] = None
     ) -> Optional[Dict[str, Any]]:
         """调用LLM生成测试用例（支持失败重试和降级方案）
 
@@ -470,14 +498,14 @@ class TestCaseGenerator:
                 if cases:
                     test_case = cases[0]
                     # 补全缺失的必填字段
-                    test_case = self._complete_required_fields(test_case, prompt)
+                    test_case = self._complete_required_fields(test_case, prompt, entry_context)
                     if attempt > 0:
                         print(f"    重试成功: {test_case.get('title', case_id)}")
                     return test_case
 
                 # LLM返回空结果，尝试降级方案
                 print(f"    LLM第{attempt + 1}次尝试返回空结果，尝试从prompt提取...")
-                fallback_case = self._extract_case_from_prompt(prompt, case_id)
+                fallback_case = self._extract_case_from_prompt(prompt, case_id, entry_context)
                 if fallback_case:
                     return fallback_case
 
@@ -496,7 +524,7 @@ class TestCaseGenerator:
                 # 检查内容是否为空或太短
                 if not json_content or len(json_content.strip()) < 10:
                     print(f"    LLM返回内容为空或过短，尝试从prompt提取...")
-                    fallback_case = self._extract_case_from_prompt(prompt, case_id)
+                    fallback_case = self._extract_case_from_prompt(prompt, case_id, entry_context)
                     if fallback_case:
                         return fallback_case
 
@@ -515,7 +543,7 @@ class TestCaseGenerator:
                         cases = json.loads(fixed_content)
                         if isinstance(cases, list) and cases:
                             test_case = cases[0]
-                            test_case = self._complete_required_fields(test_case, prompt)
+                            test_case = self._complete_required_fields(test_case, prompt, entry_context)
                             print(f"    修复成功: {test_case.get('title', case_id)}")
                             return test_case
                     except:
@@ -523,7 +551,7 @@ class TestCaseGenerator:
 
                     # 修复失败，尝试降级方案
                     print(f"    修复失败，尝试从prompt提取...")
-                    fallback_case = self._extract_case_from_prompt(prompt, case_id)
+                    fallback_case = self._extract_case_from_prompt(prompt, case_id, entry_context)
                     if fallback_case:
                         return fallback_case
 
@@ -539,7 +567,7 @@ class TestCaseGenerator:
 
                 # 尝试降级方案
                 print(f"    异常处理中，尝试从prompt提取...")
-                fallback_case = self._extract_case_from_prompt(prompt, case_id)
+                fallback_case = self._extract_case_from_prompt(prompt, case_id, entry_context)
                 if fallback_case:
                     return fallback_case
 
@@ -549,7 +577,7 @@ class TestCaseGenerator:
 
                 return None
 
-    def _extract_case_from_prompt(self, prompt: str, case_id: str) -> Optional[Dict[str, Any]]:
+    def _extract_case_from_prompt(self, prompt: str, case_id: str, entry_context: Dict[str, Any] = None) -> Optional[Dict[str, Any]]:
         """从prompt中提取测试用例（当LLM返回空内容时的降级方案）
 
         prompt中包含了测试用例的完整JSON模板，直接提取返回
@@ -591,7 +619,7 @@ class TestCaseGenerator:
                         try:
                             test_case = json.loads(json_str)
                             if test_case:
-                                test_case = self._complete_required_fields(test_case, prompt)
+                                test_case = self._complete_required_fields(test_case, prompt, entry_context)
                                 print(f"    从prompt提取成功: {test_case.get('title', case_id)}")
                                 return test_case
                         except json.JSONDecodeError:
@@ -608,7 +636,7 @@ class TestCaseGenerator:
                     try:
                         test_case = json.loads(json_str)
                         if test_case:
-                            test_case = self._complete_required_fields(test_case, prompt)
+                            test_case = self._complete_required_fields(test_case, prompt, entry_context)
                             print(f"    从prompt提取成功: {test_case.get('title', case_id)}")
                             return test_case
                     except json.JSONDecodeError:
@@ -626,7 +654,7 @@ class TestCaseGenerator:
                         if full_json:
                             test_case = json.loads(full_json)
                             if test_case and test_case.get('case_id') == case_id:
-                                test_case = self._complete_required_fields(test_case, prompt)
+                                test_case = self._complete_required_fields(test_case, prompt, entry_context)
                                 print(f"    从prompt提取成功(兜底): {test_case.get('title', case_id)}")
                                 return test_case
                     except:
@@ -684,7 +712,7 @@ class TestCaseGenerator:
 
         return result
 
-    def _complete_required_fields(self, test_case: Dict, prompt: str) -> Dict[str, Any]:
+    def _complete_required_fields(self, test_case: Dict, prompt: str, entry_context: Dict[str, Any] = None) -> Dict[str, Any]:
         """补全测试用例中缺失的必填字段
 
         从prompt中提取完整的请求体示例，然后补全到测试用例中
@@ -692,45 +720,119 @@ class TestCaseGenerator:
         Args:
             test_case: 生成的测试用例
             prompt: 原始prompt（包含完整请求体示例）
+            entry_context: 条目上下文（包含参数定义和默认值信息）
 
         Returns:
             补全后的测试用例
         """
+        import re
+        import json as json_module
+
         request = test_case.get('request', {})
         body = request.get('body', {})
 
         # 从prompt中提取完整的请求体JSON示例
-        import re
-        # 匹配 prompt 中的 body: {...} 部分
-        body_pattern = r'"body":\s*\{[^}]+\}'
-        matches = re.findall(body_pattern, prompt)
+        # 使用更健壮的方法：查找 "body":{...} 模式
+        body_json_pattern = r'"body":\s*(\{[^}]*(?:\{[^}]*\}[^}]*)*\})'
+        matches = re.findall(body_json_pattern, prompt)
 
         if matches:
-            # 获取最后一个完整的body示例（通常是最完整的）
             for match in reversed(matches):
                 try:
-                    # 解析出完整的body
-                    full_body_match = re.search(r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}', match)
-                    if full_body_match:
-                        full_body_str = full_body_match.group()
-                        # 提取所有键值对
-                        key_value_pattern = r'"(\w+)":\s*([^,}]+)'
-                        extracted = dict(re.findall(key_value_pattern, full_body_str))
-
-                        # 补全缺失的字段
-                        for key, value in extracted.items():
-                            if key not in body:
+                    # 修复 JSON（添加缺失的引号等）
+                    fixed_json = self._fix_unquoted_keys(match)
+                    # 解析 JSON
+                    full_body = json_module.loads(fixed_json)
+                    if isinstance(full_body, dict):
+                        # 补全缺失的字段并替换占位符
+                        for key, value in full_body.items():
+                            original_value = body.get(key)
+                            # 如果原值不存在或是占位符，则使用完整body中的值
+                            if key not in body or self._is_placeholder(str(original_value)):
                                 body[key] = value
-                                print(f"      补全字段: {key} = {value}")
-
+                                if key not in request.get('body', {}):
+                                    print(f"      补全字段: {key} = {value}")
+                            else:
+                                # 原值存在但可能是占位符，需要替换
+                                body[key] = self._replace_placeholders(str(original_value), key, entry_context)
                         # 更新body
                         request['body'] = body
                         test_case['request'] = request
                         break
-                except Exception:
+                except Exception as e:
                     continue
 
+        # 再次检查body中的所有值，替换任何剩余的占位符
+        for key in list(body.keys()):
+            value = body[key]
+            if self._is_placeholder(str(value)):
+                new_value = self._replace_placeholders(str(value), key, entry_context)
+                if new_value != value:
+                    body[key] = new_value
+                    print(f"      替换占位符: {key} = {new_value}")
+
+        request['body'] = body
+        test_case['request'] = request
         return test_case
+
+    def _is_placeholder(self, value: str) -> bool:
+        """检查值是否是占位符"""
+        import re
+        placeholder_patterns = [
+            r'^<.*_有效值>$',           # <integer_有效值>, <string_有效值>
+            r'^<.*_测试值>$',           # <content_测试值>
+            r'^<.*>$',                  # 其他 <xxx>
+        ]
+        for pattern in placeholder_patterns:
+            if re.match(pattern, str(value)):
+                return True
+        return False
+
+    def _replace_placeholders(self, value: str, param_name: str, interface_context: Dict[str, Any] = None) -> str:
+        """替换值中的占位符为合理默认值
+
+        Args:
+            value: 要替换的值
+            param_name: 参数名
+            interface_context: 接口上下文（包含参数定义和默认值信息）
+        """
+        import re
+        placeholder_patterns = [
+            r'^<.*_有效值>$',           # <integer_有效值>, <string_有效值>
+            r'^<.*_测试值>$',           # <content_测试值>
+            r'^<.*>$',                  # 其他 <xxx>
+        ]
+        for pattern in placeholder_patterns:
+            if re.match(pattern, str(value)):
+                # 首先尝试从接口上下文中获取默认值
+                if interface_context:
+                    parameters = interface_context.get('request_parameters', [])
+                    for param in parameters:
+                        if param.get('name') == param_name:
+                            # 如果有default字段，使用default值
+                            if 'default' in param:
+                                return param['default']
+                            # 如果是可选参数但没有default，根据参数类型生成合理默认值
+                            param_type = param.get('type', 'string')
+                            if param_type == 'integer' or param_type == 'number':
+                                return 1
+                            elif param_type == 'boolean':
+                                return True
+                            else:
+                                return f'{param_name}_default_value'
+
+                # 如果没有接口上下文，根据参数名生成合理的默认值
+                if 'type' in param_name.lower():
+                    return 1
+                elif 'id' in param_name.lower():
+                    return 1
+                elif 'time' in param_name.lower():
+                    return '2024-01-01T00:00:00Z'
+                elif 'date' in param_name.lower():
+                    return '2024-01-01'
+                else:
+                    return f'{param_name}_default_value'
+        return value
 
     def _fix_unquoted_keys(self, json_str: str) -> str:
         """修复JSON中未加引号的键"""
@@ -777,8 +879,20 @@ class TestCaseGenerator:
             else:
                 request_data['params'] = params
 
-            # 自动添加 Authorization header（如果不存在）
-            if 'Authorization' not in request_data.get('headers', {}):
+            # 自动添加 Authorization header（仅当需要认证时）
+            case_id = test_case.get('case_id', '')
+            title = test_case.get('title', '')
+            description = test_case.get('description', '')
+
+            # 检查是否是无认证用例：如果case_id以NOR_NOAUTH_开头或description中包含"无认证"
+            is_no_auth_case = (
+                case_id.startswith('NOR_NOAUTH_') or
+                '无认证' in description or
+                '无Authorization' in description or
+                '不带Authorization' in description
+            )
+
+            if 'Authorization' not in request_data.get('headers', {}) and not is_no_auth_case:
                 # 获取对应服务的 token
                 token = self.http_executor._get_token(file_path) if hasattr(self.http_executor, '_get_token') else ''
                 if token:

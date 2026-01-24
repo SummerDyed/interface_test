@@ -20,7 +20,7 @@ test_server:
       token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiZFljYVU0MDl3a2NzZVdZODlhOHY3eG15YWRYUFc1cHEifQ.XvS0owL1D-lHmcz-XQ1GIhNnKiDQP0Inai4PznDJzZA
     maiban-nurse:
       url: http://120.79.173.8:8201/maiban-nurse
-      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiMGNVVk5iZEUzWElHT0ttNFM1VHB1elppbzJrODFhbnAifQ.ApsLWU_97DqGPddDI3FY2qsPidAkBhjOkh5qF1pSjN0
+      token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJsb2dpblR5cGUiOiJsb2dpbiIsImxvZ2luSWQiOjEsInJuU3RyIjoiNHcyVVZTbEF1aFJicFluWVM1SmJ4Qjl5ZHg5bGd4MUsifQ.ZY1fQamgEMItq5KGqj2l850Z3BtAMO2-ylQzhgvZKu4
     maiban-auth:
       url: http://120.79.173.8:8201/maiban-auth
       token: ${MAIBAN_AUTH_TOKEN}
